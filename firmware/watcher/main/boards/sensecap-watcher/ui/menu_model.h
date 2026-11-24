@@ -44,9 +44,10 @@ enum class MenuPage {
     Mirror,
     Contacts,
     Contact,
-    Skins  // 设置中的皮肤选择页，旧页面编号保持稳定。
+    Skins,  // 设置中的皮肤选择页，旧页面编号保持稳定。
+    ConfirmReboot  // 重启单独确认，避免与关机混淆。
 };
-// MenuInput 来自按钮、滚轮或触摸；Back 只返回，不像主页长按那样打开菜单。
+// MenuInput 来自按钮、滚轮或触摸；Back 用于返回上一级。
 enum class MenuInput {
     Click,
     DoubleClick,
@@ -98,7 +99,8 @@ enum class MenuTarget : size_t {
     SkinGreen,
     SkinBlue,
     SkinLight,
-    Back = TouchBackIndex
+    Back = TouchBackIndex,
+    Reboot  // 独立重启入口，不改变既有触摸目标编号。
 };
 // MenuAction 返回需要由主任务执行的动作；CallVolumeDelta 的参数是相对音量变化。
 enum class MenuAction {
@@ -122,7 +124,8 @@ enum class MenuAction {
     LoadContacts,
     DialVoice,
     DialVideo,
-    Skin  // 参数为皮肤索引，通过应用任务保存主题选择。
+    Skin,  // 参数为皮肤索引，通过应用任务保存主题选择。
+    Reboot  // 确认后重启设备。
 };
 
 // MenuModel 仅由显示任务持有；固定字段避免滚轮事件造成反复堆分配。
@@ -167,9 +170,11 @@ public:
         if (page_ == MenuPage::Power)
             return index == 0   ? MenuTarget::Back
                    : index == 1 ? MenuTarget::Shutdown
-                                : MenuTarget::Reset;
+                   : index == 2 ? MenuTarget::Reset
+                                : MenuTarget::Reboot;
         if (page_ == MenuPage::ConfirmPower || page_ == MenuPage::ConfirmReset ||
-            page_ == MenuPage::ConfirmNetwork || page_ == MenuPage::ConfirmBind)
+            page_ == MenuPage::ConfirmNetwork || page_ == MenuPage::ConfirmBind ||
+            page_ == MenuPage::ConfirmReboot)
             return index == 0 ? MenuTarget::Cancel : MenuTarget::Confirm;
         if (page_ == MenuPage::NetworkResult && network_saved_)
             return MenuTarget::Finish;
@@ -330,12 +335,16 @@ public:
                 return MenuAction::CancelNetwork;
             }
             if (page_ == MenuPage::Home) {
-                Open(MenuPage::Main);
-                return MenuAction::CloseChat;
+                power_confirmation_from_home_ = true;
+                Open(MenuPage::ConfirmPower);
+                return MenuAction::None;
             }
             if (page_ == MenuPage::Main)
                 Home();
-            else if (page_ == MenuPage::ConfirmPower || page_ == MenuPage::ConfirmReset)
+            else if (page_ == MenuPage::ConfirmPower && power_confirmation_from_home_)
+                Home();
+            else if (page_ == MenuPage::ConfirmPower || page_ == MenuPage::ConfirmReset ||
+                     page_ == MenuPage::ConfirmReboot)
                 Open(MenuPage::Power);
             else if (page_ == MenuPage::Contact) {
                 Open(MenuPage::Contacts);
@@ -504,18 +513,26 @@ public:
             case MenuPage::Power:
                 if (focus_ == 0)
                     Open(MenuPage::Main);
-                else
-                    Open(focus_ == 1 ? MenuPage::ConfirmPower : MenuPage::ConfirmReset);
+                else {
+                    power_confirmation_from_home_ = false;
+                    Open(focus_ == 1 ? MenuPage::ConfirmPower
+                         : focus_ == 2 ? MenuPage::ConfirmReset : MenuPage::ConfirmReboot);
+                }
                 break;
             case MenuPage::ConfirmPower:
-            case MenuPage::ConfirmReset: {
-                const auto action =
-                    page_ == MenuPage::ConfirmPower ? MenuAction::Power : MenuAction::Reset;
+            case MenuPage::ConfirmReset:
+            case MenuPage::ConfirmReboot: {
+                const auto action = page_ == MenuPage::ConfirmPower ? MenuAction::Power
+                                  : page_ == MenuPage::ConfirmReset ? MenuAction::Reset
+                                                                   : MenuAction::Reboot;
                 if (focus_ == 1) {
                     Home();
                     return action;
                 }
-                Open(MenuPage::Power);
+                if (page_ == MenuPage::ConfirmPower && power_confirmation_from_home_)
+                    Home();
+                else
+                    Open(MenuPage::Power);
                 break;
             }
             default:
@@ -577,7 +594,7 @@ public:
                                      : 2 + contacts_count_ + (contacts_offset_ > 0 ? 1 : 0) +
                                            (contacts_more_ ? 1 : 0);
         if (page_ == MenuPage::Power)
-            return 3;
+            return 4;
         if (page_ == MenuPage::Network)
             return 3;
         if (page_ == MenuPage::Volume || page_ == MenuPage::Brightness)
@@ -589,7 +606,8 @@ public:
         if (page_ == MenuPage::NetworkResult)
             return network_saved_ ? 1 : 2;
         if (page_ == MenuPage::Network || page_ == MenuPage::ConfirmPower ||
-            page_ == MenuPage::ConfirmReset || page_ == MenuPage::ConfirmNetwork)
+            page_ == MenuPage::ConfirmReset || page_ == MenuPage::ConfirmNetwork ||
+            page_ == MenuPage::ConfirmReboot)
             return 2;
         return 1;
     }
@@ -646,6 +664,7 @@ private:
     MenuPage page_ = MenuPage::Home;     // 当前层级。
     size_t skin_index_ = 0;              // 已选或待应用的皮肤，默认暗夜绿。
     size_t home_focus_ = 0;              // 表盘选中功能，返回时恢复。
+    bool power_confirmation_from_home_ = false;  // 取消关机时返回触发确认的页面。
     bool conversation_active_ = false;   // 原设备状态确认的AI连接、收音或播放阶段。
     size_t contacts_slice_ = 0;          // 批次内部两条一屏，返回详情时保留。
     size_t focus_ = 0;                   // 当前选中条目。

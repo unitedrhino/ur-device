@@ -50,3 +50,7 @@ idf.py -DBOARD_NAME=sensecap-watcher build flash
 esptool.py --chip esp32s3 --baud 2000000 --before default_reset --after hard_reset --no-stub read_flash 0x9000 204800 nvsfactory.bin
 
 ```
+
+## 电源操作
+
+在表盘页长按滚轮约 2 秒可打开关机确认，默认选中取消。设置菜单的“电源”中提供关闭电源、恢复出厂和重启设备，各操作均需确认。屏幕休眠时首次操作只唤醒屏幕。

@@ -147,7 +147,7 @@ public:
             lv_label_set_text(clock_, value);
     }
     // Render 按页面铺排；contacts固定最多四项，network_title由原事务状态提供。
-    void Render(const MenuModel& model, const std::vector<UrCallContact>& contacts, bool charging,
+    void Render(const MenuModel& model, const std::vector<UrCallContact>& contacts, bool /*charging*/,
                 const std::string& network_title, const std::string& version) {
         const auto page = model.Page();  // 页面与焦点只在显示任务读取。
         const bool animate =
@@ -293,11 +293,17 @@ public:
                 case MenuPage::Power:
                     title = "电源";
                     labels[0] = "返回设置";
-                    labels[1] = charging ? "重启设备" : "关闭电源";
+                    labels[1] = "关闭电源";
                     labels[2] = "恢复出厂";
+                    labels[3] = "重启设备";
                     break;
                 case MenuPage::ConfirmPower:
-                    title = charging ? "确认重启？" : "确认关机？";
+                    title = "确认关机？";
+                    labels[0] = "取消";
+                    labels[1] = "确认";
+                    break;
+                case MenuPage::ConfirmReboot:
+                    title = "确认重启？";
                     labels[0] = "取消";
                     labels[1] = "确认";
                     break;
@@ -336,7 +342,8 @@ public:
             }
             Header(title, model.TargetAt(model.Focus()) == MenuTarget::Back);
             if (page == MenuPage::ConfirmPower || page == MenuPage::ConfirmReset ||
-                page == MenuPage::ConfirmBind || page == MenuPage::ConfirmNetwork) {
+                page == MenuPage::ConfirmBind || page == MenuPage::ConfirmNetwork ||
+                page == MenuPage::ConfirmReboot) {
                 Header("确认操作");
                 Text(detail_,
                      page == MenuPage::ConfirmReset ? "清除绑定和网络\n并恢复出厂设置？" : title,

@@ -143,7 +143,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             bool busy;  // OTA 或相机占用时拒绝进入菜单。
             int volume;  // 进入菜单时的实际设置。
             int brightness;  // 进入菜单时的实际背光。
-            bool charging;  // 电源页区分 USB 重启与电池关机。
+            bool charging;  // 输入时的供电状态快照。
             bool confirm_network = false;  // 云端请求只打开确认页，不自动执行。
             int touch_index = -1;  // 非负值为触摸选中的行，仍经应用任务检查资源占用。
             uint32_t input_epoch = 0;     // 输入所属的表盘、AI或通话显示阶段。
@@ -776,7 +776,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
         }
         // PostTouch 将经板级互斥检查的触摸输入交回唯一显示任务。
         void PostTouch(size_t index, uint32_t revision, bool busy, int volume, int brightness, bool charging) {
-            if (!menu_events_ || index > watcher::TouchBackIndex) return;
+            if (!menu_events_ || index > static_cast<size_t>(watcher::MenuTarget::Reboot)) return;
             MenuEvent event{watcher::MenuInput::Click, false, busy, volume, brightness, charging};
             event.input_epoch = input_epoch_.load();
             event.touch_index = static_cast<int>(index);
@@ -1436,8 +1436,11 @@ private:
                 ur_device_request_report();
                 break;
             case watcher::MenuAction::Power:
-                if (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0) app.Reboot();
-                else { IoExpanderSetLevel(BSP_PWR_LCD, 0); IoExpanderSetLevel(BSP_PWR_SYSTEM, 0); }
+                IoExpanderSetLevel(BSP_PWR_LCD, 0);
+                IoExpanderSetLevel(BSP_PWR_SYSTEM, 0);
+                break;
+            case watcher::MenuAction::Reboot:
+                app.Reboot();
                 break;
             case watcher::MenuAction::Reset:
                 ur_bridge_clear_device_info();
