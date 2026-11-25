@@ -29,6 +29,9 @@ LV_FONT_DECLARE(font_material_symbols_20_4);
 #if CONFIG_UR_BLE_PROVISION
 #include "ur_ble_provision.h"
 #endif
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+#include "ur_serial_provision.h"
+#endif
 #include <ssid_manager.h>
 #include "sensecap_audio_codec.h"
 #include "display/lcd_display.h"
@@ -2512,6 +2515,10 @@ public:
         GetBacklight()->RestoreBrightness();  // 对于不带摄像头的版本，InitializeCamera需要3s, 所以先恢复背光亮度
         InitializeCamera();
         ESP_LOGI("HeapProbe", "post-camera internal=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 正式固件没有串口 REPL，由串口换网独占输入；失败只关闭换网入口，不影响其他功能。
+        (void)ur_serial_provision_start();
+#endif
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -2603,6 +2610,14 @@ public:
                 return;
             }
             const bool trial = mode == UR_NETWORK_TRIAL;
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+            // 串口换网优先：接线场景不需要手机，独占 worker 会在超时或失败时自行回滚重启。
+            if (!trial && ur_serial_network_start()) {
+                display_->SetStatus("等待串口写入 Wi-Fi");
+                display_->ShowNotification("等待串口写入 Wi-Fi", 180000);
+                return;
+            }
+#endif
             display_->SetStatus(trial ? "正在恢复连接" : "等待手机连接");
             display_->ShowNotification(trial ? "请保持设备通电" : "小程序 → 设备设置 → Wi-Fi 管理", 180000);
             const bool started = ur_ble_network_start(trial, [](bool connected, void* context) {

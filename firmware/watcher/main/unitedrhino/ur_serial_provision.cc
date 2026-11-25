@@ -1,6 +1,7 @@
-// 串口换网：USB Serial/JTAG 无回显帧作为既有换网事务的候选来源，仅正式固件编译。
+// 串口换网：无回显二进制帧作为既有换网事务的候选来源，仅正式固件编译。
 // 本文件分三段：串口读取任务解析帧并在正常运行时受理 begin；独占换网 worker 用临时 STA
 // 验证候选后提交；对外接口负责驱动安装与两类任务的启动。
+// 串口硬件按板型区分：坦克用芯片原生 USB Serial/JTAG，Watcher 用 UART0（经 USB-UART 桥）。
 #include "ur_serial_provision.h"
 
 #include <atomic>
@@ -8,7 +9,15 @@
 #include <cstring>
 #include <mutex>
 
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 #include <driver/usb_serial_jtag.h>
+#define UR_SERIAL_VIA_USB_JTAG 1
+#else
+// Watcher 无原生 USB 控制台：安装 UART 驱动后从 RX 读取，日志仍走同一 UART 的 TX。
+#include <driver/uart.h>
+#define UR_SERIAL_UART_NUM UART_NUM_0
+#define UR_SERIAL_UART_RX_BUF 1024  // 至少容纳一整帧并留出突发余量。
+#endif
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -98,7 +107,12 @@ void ReaderTask(void*) {
     watcher::SerialFrame frame;
     int64_t partial_since_us = 0;  // 半截帧首个字节的时刻，0 表示当前没有半截帧。
     for (;;) {
+#ifdef UR_SERIAL_VIA_USB_JTAG
         const int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), pdMS_TO_TICKS(200));
+#else
+        const int count = uart_read_bytes(UR_SERIAL_UART_NUM, bytes, sizeof(bytes),
+                                          pdMS_TO_TICKS(200));
+#endif
         if (count <= 0) {
             // 半截帧长时间没有后续字节说明主机已放弃，丢弃以免之后的帧被拼到它后面。
             if (partial_since_us != 0 &&
@@ -282,17 +296,27 @@ extern "C" {
 // ur_serial_provision_start 安装串口驱动并启动读取任务；任何失败都只关闭本功能。
 bool ur_serial_provision_start(void) {
     if (s_started) return true;
+#ifdef UR_SERIAL_VIA_USB_JTAG
     usb_serial_jtag_driver_config_t config = {};
     config.rx_buffer_size = kSerialRxBuffer;
     config.tx_buffer_size = kSerialTxBuffer;
     const esp_err_t error = usb_serial_jtag_driver_install(&config);
+#else
+    // UART0 已被日志输出使用；本驱动只接管 RX 队列，TX 仍由控制台写出，不冲突。
+    const esp_err_t error = uart_driver_install(UR_SERIAL_UART_NUM, UR_SERIAL_UART_RX_BUF, 0, 0,
+                                                nullptr, 0);
+#endif
     if (error != ESP_OK) {
         ESP_LOGW(kTag, "serial driver unavailable: %s", esp_err_to_name(error));
         return false;
     }
     if (xTaskCreate(ReaderTask, "ur_serial_read", 8192, nullptr, 3, nullptr) != pdPASS) {
         ESP_LOGE(kTag, "serial listener task unavailable");
+#ifdef UR_SERIAL_VIA_USB_JTAG
         usb_serial_jtag_driver_uninstall();
+#else
+        uart_driver_delete(UR_SERIAL_UART_NUM);
+#endif
         return false;
     }
     s_started = true;
