@@ -229,6 +229,14 @@ if [ "$ENABLE_UR_AI_E2E_TEST" = "1" ]; then
 else
   grep -Fqx "# CONFIG_UR_AI_E2E_TEST is not set" sdkconfig || { echo "正式固件意外启用了语音 E2E" >&2; exit 1; }
 fi &&
+if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
+  if [ "$ENABLE_UR_AI_E2E_TEST" = "1" ]; then
+    # 测试包的串口 REPL 与串口换网争用同一驱动，Kconfig 隐藏该选项后不得残留开启值。
+    ! grep -Eq "^CONFIG_UR_SERIAL_WIFI_CONFIG=" sdkconfig || { echo "测试包不能同时启用串口换网与串口 REPL" >&2; exit 1; }
+  else
+    grep -Fqx "CONFIG_UR_SERIAL_WIFI_CONFIG=y" sdkconfig || { echo "坦克正式固件缺少串口换网配置" >&2; exit 1; }
+  fi
+fi &&
 if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
   grep -Fqx "CONFIG_UR_AI_SIGNALING=y" sdkconfig || { echo "缺少统一信令配置" >&2; exit 1; }
   if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then

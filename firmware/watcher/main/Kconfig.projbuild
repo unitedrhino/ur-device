@@ -1166,6 +1166,16 @@ config UR_BLE_PROVISION_TIMEOUT_MS
     default 180000
     range 30000 600000
 
+config UR_SERIAL_WIFI_CONFIG
+    bool "启用串口换网（USB Serial/JTAG 无回显帧）"
+    depends on ESP_CONSOLE_USB_SERIAL_JTAG && !UR_AI_E2E_TEST
+    default y if BOARD_TYPE_ESP_SPARKBOT
+    help
+        正式固件通过 USB Serial/JTAG 接收二进制换网帧：begin 进入独占换网启动，
+        candidate 提供候选 Wi-Fi，候选取得 IP 并核对后才写入正式列表；超时或失败恢复原网络，
+        不改变设备身份与绑定。串口输入由本功能独占且不回显，测试包的串口 REPL 使用同一驱动，
+        两者不能同时启用。
+
 config UR_PLATFORM_OTA
     bool "启用联犀全量 OTA"
     default y if BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
