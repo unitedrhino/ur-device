@@ -178,7 +178,8 @@ public:
                                    MATERIAL_SYMBOLS_PHOTO_CAMERA, MATERIAL_SYMBOLS_IMAGE,
                                    MATERIAL_SYMBOLS_SETTINGS};
             Text(clock_, clock_text_.c_str(), 48, 108, 190, 64);
-            Text(title_, names[model.Focus()], 48, 204, 180, 90);
+            // 宽度留出高亮按钮前的全部余量：字体回退变大时说明文字不得被DOT截成单字。
+            Text(title_, names[model.Focus()], 48, 204, 200, 90);
             lv_obj_set_style_text_align(clock_, LV_TEXT_ALIGN_LEFT, 0);
             lv_obj_set_style_text_align(title_, LV_TEXT_ALIGN_LEFT, 0);
             lv_obj_set_style_text_color(title_, lv_color_hex(palette_->accent), 0);

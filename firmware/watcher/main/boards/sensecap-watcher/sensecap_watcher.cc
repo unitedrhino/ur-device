@@ -345,6 +345,19 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             }
         }
 
+        // MenuFont 在菜单小字库低内存创建失败时回退主题资源字体。空指针会让LVGL
+        // 回退默认大字体，把表盘左侧提示与模式名按宽度截成一个字；只在首次失败记录日志。
+        const lv_font_t* MenuFont(const LvglTheme* theme) {
+            if (menu_small_font_ && menu_small_font_->font() != nullptr)
+                return menu_small_font_->font();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                ESP_LOGE(TAG, "menu font unavailable; fallback to theme text font");
+            }
+            return theme->text_font() ? theme->text_font()->font() : nullptr;
+        }
+
         // LayoutStatusText 将空闲提示放在左侧功能名称下方，原对话状态沿用底部区域。
         void LayoutStatusText(bool dial_home) {
             if (!status_bar_ || !notification_label_) return;
@@ -352,7 +365,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             lv_obj_set_size(status_bar_, dial_home ? 180 : 260, dial_home ? 86 : 48);
             lv_obj_align(status_bar_, dial_home ? LV_ALIGN_TOP_LEFT : LV_ALIGN_TOP_MID,
                          dial_home ? 48 : 0, dial_home ? 266 : 292);
-            lv_obj_set_style_text_font(notification_label_, dial_home ? menu_small_font_->font()
+            lv_obj_set_style_text_font(notification_label_, dial_home ? MenuFont(theme)
                 : theme->text_font()->font(), 0);
             lv_obj_set_width(notification_label_, dial_home ? 180 : 250);
             lv_obj_set_height(notification_label_, dial_home ? 86 : LV_SIZE_CONTENT);
@@ -431,7 +444,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             }
             const auto* theme =
                 static_cast<LvglTheme*>(current_theme_);  // 主题释放前SetTheme也会重绑隐藏视图。
-            dial_view_.SetFonts(theme->text_font()->font(), menu_small_font_->font(),
+            dial_view_.SetFonts(theme->text_font()->font(), MenuFont(theme),
                                 theme->large_icon_font()->font(), &lv_font_montserrat_48);
             const std::string network =
                 shown_network_.blocked ? "配置存储异常，请重启"
@@ -808,7 +821,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             if (menu_page_.screen) lv_obj_set_style_text_font(menu_page_.screen, text_font, 0);
             if (display_) lv_obj_set_style_text_font(lv_display_get_layer_top(display_), text_font, 0);
             if (dial_view_.Screen())
-                dial_view_.SetFonts(text_font, menu_small_font_->font(),
+                dial_view_.SetFonts(text_font, MenuFont(static_cast<LvglTheme*>(theme)),
                                     static_cast<LvglTheme*>(theme)->large_icon_font()->font(),
                                     &lv_font_montserrat_48, refresh_fonts);
             ApplySkinColors();
