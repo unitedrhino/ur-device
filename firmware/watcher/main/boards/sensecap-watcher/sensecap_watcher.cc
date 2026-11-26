@@ -128,6 +128,9 @@ static bool SetMirrorEnabled(Camera* camera, bool enabled) {
 #if CONFIG_UR_AI_SIGNALING_WEBRTC
 #include "ur_signaling_call.h"
 #include "ur_signaling_protocol.h"
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+#include "ur_signaling_call_video.h"
+#endif
 #include "watcher_call_ui.h"
 #endif
 #include <nvs_flash.h>
@@ -2471,9 +2474,17 @@ private:
         ESP_ERROR_CHECK(esp_console_cmd_register(&ur_hw_test_cmd));
 #endif
 
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 串口换网独占 UART 接收：REPL 创建时即安装 UART 驱动并回显输入，换网帧会被
+        // 驱动消费而无法读取，因此正式包不创建 REPL；日志输出不受影响。
+        ESP_LOGW(TAG, "console REPL disabled: serial network change owns UART input");
+        (void)repl;
+        (void)repl_config;
+#else
         esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_console_new_repl_uart(&hw_config, &repl_config, &repl));
         ESP_ERROR_CHECK(esp_console_start_repl(repl));
+#endif
     }
 
     void InitializeCamera() {
@@ -2537,6 +2548,14 @@ public:
         GetBacklight()->RestoreBrightness();  // 对于不带摄像头的版本，InitializeCamera需要3s, 所以先恢复背光亮度
         InitializeCamera();
         ESP_LOGI("HeapProbe", "post-camera internal=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+        // 视频接收渲染器必须在启动早期预创建：能力上报以它的存在声明 videoReceive，
+        // 懒创建在设备运行一段时间后可能因 PSRAM 碎片化失败，导致视频拨号被服务端
+        // 持续拒绝直到重启（现场"拨号直接断"的成因之一）。
+        if (ur::device::GetCallVideoRenderer() == nullptr) {
+            ESP_LOGE(TAG, "call video renderer prewarm failed; video calls unavailable");
+        }
+#endif
 #if CONFIG_UR_SERIAL_WIFI_CONFIG
         // 正式固件没有串口 REPL，由串口换网独占输入；失败只关闭换网入口，不影响其他功能。
         (void)ur_serial_provision_start();

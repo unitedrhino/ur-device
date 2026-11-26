@@ -13,10 +13,12 @@
 #include <driver/usb_serial_jtag.h>
 #define UR_SERIAL_VIA_USB_JTAG 1
 #else
-// Watcher 无原生 USB 控制台：安装 UART 驱动后从 RX 读取，日志仍走同一 UART 的 TX。
+// Watcher 无原生 USB 控制台：UART0 已被日志控制台占用，安装 driver 会与 console
+// 冲突而使监听起不来，因此直接轮询 UART 硬件 FIFO 读取接收字节，日志 TX 不受影响。
 #include <driver/uart.h>
+#include <hal/uart_ll.h>
 #define UR_SERIAL_UART_NUM UART_NUM_0
-#define UR_SERIAL_UART_RX_BUF 1024  // 至少容纳一整帧并留出突发余量。
+#define UR_SERIAL_UART_POLL_MS 20      // 无数据时的轮询间隔，远小于帧内字节间隔。
 #endif
 #include <esp_event.h>
 #include <esp_log.h>
@@ -35,8 +37,10 @@
 namespace {
 
 constexpr const char* kTag = "ur_serial_wifi";
+#ifdef UR_SERIAL_VIA_USB_JTAG
 constexpr size_t kSerialRxBuffer = 512;  // 至少容纳一整帧，主机一次只发一帧。
 constexpr size_t kSerialTxBuffer = 64;  // 驱动要求非零；日志不经过该缓冲。
+#endif
 constexpr uint32_t kRestartDelayMs = 300;  // 重启前留出日志经 USB 发出的时间。
 constexpr uint32_t kWorkerSliceMs = 250;  // 独占 worker 的检查节拍，总窗口由事务层约束。
 constexpr uint32_t kNotifyGotIp = 1u << 0;  // 临时 STA 取得 IP。
@@ -110,8 +114,27 @@ void ReaderTask(void*) {
 #ifdef UR_SERIAL_VIA_USB_JTAG
         const int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), pdMS_TO_TICKS(200));
 #else
-        const int count = uart_read_bytes(UR_SERIAL_UART_NUM, bytes, sizeof(bytes),
-                                          pdMS_TO_TICKS(200));
+        // 轮询硬件 FIFO：不安装驱动，避免与控制台抢占同一 UART 的中断与缓冲。
+        auto* uart_hw = UART_LL_GET_HW(UR_SERIAL_UART_NUM);
+        const uint32_t available = uart_ll_get_rxfifo_len(uart_hw);
+        const size_t received =
+            available < sizeof(bytes) ? static_cast<size_t>(available) : sizeof(bytes);
+        if (received != 0) {
+            uart_ll_read_rxfifo(uart_hw, bytes, received);
+            ESP_LOGD(kTag, "uart rx %u bytes", static_cast<unsigned>(received));
+        } else {
+            // 每 5 秒输出一次 FIFO 与外设状态，用于现场区分"数据未到达"和"解析失败"；
+            // 用调试级别，正式包默认不刷日志，需要时把本模块日志级别调到 DEBUG。
+            static int64_t next_diag_us = 0;
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us >= next_diag_us) {
+                next_diag_us = now_us + 5000000;
+                ESP_LOGD(kTag, "uart diag fifo=%u enabled=%d",
+                         static_cast<unsigned>(available), uart_ll_is_enabled(UR_SERIAL_UART_NUM) ? 1 : 0);
+            }
+            vTaskDelay(pdMS_TO_TICKS(UR_SERIAL_UART_POLL_MS));
+        }
+        const int count = static_cast<int>(received);
 #endif
         if (count <= 0) {
             // 半截帧长时间没有后续字节说明主机已放弃，丢弃以免之后的帧被拼到它后面。
@@ -302,9 +325,9 @@ bool ur_serial_provision_start(void) {
     config.tx_buffer_size = kSerialTxBuffer;
     const esp_err_t error = usb_serial_jtag_driver_install(&config);
 #else
-    // UART0 已被日志输出使用；本驱动只接管 RX 队列，TX 仍由控制台写出，不冲突。
-    const esp_err_t error = uart_driver_install(UR_SERIAL_UART_NUM, UR_SERIAL_UART_RX_BUF, 0, 0,
-                                                nullptr, 0);
+    // 控制台已在启动时配置 UART0（115200、接收使能），这里不安装 driver；
+    // RX 由读取任务轮询硬件 FIFO 获取，避免与 console 抢占同一外设。
+    const esp_err_t error = ESP_OK;
 #endif
     if (error != ESP_OK) {
         ESP_LOGW(kTag, "serial driver unavailable: %s", esp_err_to_name(error));
@@ -314,8 +337,6 @@ bool ur_serial_provision_start(void) {
         ESP_LOGE(kTag, "serial listener task unavailable");
 #ifdef UR_SERIAL_VIA_USB_JTAG
         usb_serial_jtag_driver_uninstall();
-#else
-        uart_driver_delete(UR_SERIAL_UART_NUM);
 #endif
         return false;
     }

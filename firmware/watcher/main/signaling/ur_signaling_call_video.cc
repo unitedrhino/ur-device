@@ -494,8 +494,10 @@ CallVideoRenderer* GetCallVideoRenderer() {
     if (current != nullptr) {
         return current;
     }
+    // 实例只含指针与同步量（约200字节），放内部RAM：预创建在启动期占用PSRAM堆顶
+    // 会改变后续JPEG解码缓冲的物理布局，实测使双边视频解码慢约5倍（真机对比）。
     void* memory =
-        heap_caps_malloc(sizeof(CallVideoRendererImpl), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        heap_caps_malloc(sizeof(CallVideoRendererImpl), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (memory == nullptr) {
         ESP_LOGE(kTag, "call video renderer instance alloc failed");
         return nullptr;

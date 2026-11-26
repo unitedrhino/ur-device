@@ -83,16 +83,18 @@ private:
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_HUMAN_CALL_UDP_AV && \
     CONFIG_JD_USE_ROM
         // ROM TJpgD推荐3.1KB工作区；固定4KB PSRAM避免SIMD解码器占用紧缺内部DMA堆。
+        // 工作区与输出缓冲按64字节（PSRAM缓存行）对齐，逐行写RGB565不跨缓存行。
         constexpr size_t kRomWorkBytes = 4096;
         auto* work = static_cast<uint8_t*>(
-            heap_caps_aligned_alloc(16, kRomWorkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            heap_caps_aligned_alloc(64, kRomWorkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         bool ready = work != nullptr;  // 回退上下文逐帧创建并释放，不持有内部工作区。
 #else
         bool ready = jpeg_dec_open(&cfg, &decoder) == JPEG_ERR_OK;
 #endif
         for (auto& p : buffers) {
+            // 输出缓冲同步按64字节缓存行对齐（115200 本身是64的倍数，仍须起点对齐）。
             p = static_cast<uint8_t*>(
-                heap_caps_aligned_alloc(16, 240 * 240 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                heap_caps_aligned_alloc(64, 240 * 240 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             ready = ready && p;
         }
         ur::device::RemoteVideoGate gate;
