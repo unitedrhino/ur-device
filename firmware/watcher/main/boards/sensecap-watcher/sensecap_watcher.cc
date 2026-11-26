@@ -1110,6 +1110,8 @@ private:
     esp_lcd_panel_io_handle_t touch_io_ = nullptr;  // 触摸通信句柄随板实例存活。
     esp_lcd_touch_handle_t touch_ = nullptr;  // 不额外创建显示驱动。
     std::atomic<bool> screen_asleep_{false};  // 首次唤醒手势不触发业务动作。
+    // USB 供电下的"关闭电源"只关背光保持可唤醒；此标记让首个滚轮或触摸恢复屏幕。
+    std::atomic<bool> soft_power_off_{false};
     std::atomic<bool> network_flow_{false};  // 独占换网期间禁止普通按钮业务和息屏。
     std::string network_confirmation_id_;  // 当前确认页关联请求，仅应用任务读写。
     button_driver_t* btn_driver_ = nullptr;
@@ -1360,6 +1362,11 @@ private:
             if (!display_)
                 return;
             power_save_timer_->WakeUp();
+            // USB 供电的"关闭电源"只关背光保持可唤醒；首个滚轮动作恢复屏幕但不执行业务。
+            if (soft_power_off_.exchange(false)) {
+                GetBacklight()->RestoreBrightness();
+                return;
+            }
             ur_network_status_t status{};
             ur_network_status(&status);
             // 受理阶段也可能遇到存储故障，不能只在独占启动模式提供恢复入口。
@@ -1451,10 +1458,20 @@ private:
                 /* 本地亮度变更立即上报物模型，避免平台读到旧值。 */
                 ur_device_request_report();
                 break;
-            case watcher::MenuAction::Power:
-                IoExpanderSetLevel(BSP_PWR_LCD, 0);
-                IoExpanderSetLevel(BSP_PWR_SYSTEM, 0);
+            case watcher::MenuAction::Power: {
+                // USB 供电时断开系统电源会让整块板子失去响应，滚轮与触摸都无法唤醒，
+                // 只能拔插数据线；这一路径与省电超时关机保持一致，仅关背光保持可唤醒。
+                const bool usb_powered = (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0);
+                if (usb_powered) {
+                    ESP_LOGI(TAG, "power off on USB supply; backlight off, knob wakes");
+                    soft_power_off_.store(true);
+                    GetBacklight()->SetBrightness(0);
+                } else {
+                    IoExpanderSetLevel(BSP_PWR_LCD, 0);
+                    IoExpanderSetLevel(BSP_PWR_SYSTEM, 0);
+                }
                 break;
+            }
             case watcher::MenuAction::Reboot:
                 app.Reboot();
                 break;
@@ -1583,6 +1600,11 @@ private:
         esp_lcd_touch_read_data(touch_);
         vTaskDelay(pdMS_TO_TICKS(100));
         display_->AttachTouch(touch_, [this]() {
+            // USB 供电的"关闭电源"只关背光：首个接触恢复屏幕并吞掉本次动作。
+            if (soft_power_off_.exchange(false)) {
+                GetBacklight()->RestoreBrightness();
+                return true;
+            }
             const bool asleep = screen_asleep_.load();
             Application::GetInstance().Schedule([this]() { power_save_timer_->WakeUp(); });
             return asleep;
