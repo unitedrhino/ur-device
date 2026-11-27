@@ -1290,6 +1290,14 @@ config UR_UDP_TX_TRACE
         状态不等同于空口ACK或云端收到，未知布局及观察丢失不能作为完整证据。
         正式固件及普通语音验收默认关闭，不改变发送、重传或通过标准。
 
+config UR_CALL_AUDIO_TRACE
+    bool "通话音频分段耗时按信息级输出"
+    depends on UR_HUMAN_CALL_UDP_AV
+    default n
+    help
+        诊断用：Watcher UDP 通话默认把 call audio span 分段统计降为调试级不输出，
+        开启后按信息级每五秒输出一次收包、编解码与播放耗时，不改变任何通话行为。
+
 config UR_PLATFORM_BASE_URL
     string "联犀平台 HTTP 基址"
     depends on UR_PLATFORM_OTA

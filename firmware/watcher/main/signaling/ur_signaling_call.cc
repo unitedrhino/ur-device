@@ -837,11 +837,17 @@ private:
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
         call_capture_audio_.Process(pcm);
 #endif
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        const auto shaped = esp_timer_get_time();  // 诊断用：整形结束时刻，与编解码耗时分开统计。
+#endif
         const bool ok = call_codec_->encode(pcm, opus);
         std::lock_guard<std::mutex> lock(decode_trace_mutex_);
         last_encode_core_ = xPortGetCoreID();
         encode_time_us_ += esp_timer_get_time() - started;
         ++encode_attempts_;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        encode_shape_us_ += shaped - started;
+#endif
         if (!ok)
             ++encode_failures_;
         return ok;
@@ -850,6 +856,9 @@ private:
     bool DecodeCall(const std::vector<uint8_t>& opus, std::vector<int16_t>& pcm) {
         const auto started = esp_timer_get_time();
         const bool ok = call_codec_->decode(opus, pcm);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        const auto decoded = esp_timer_get_time();  // 诊断用：解码结束时刻，整形耗时单列。
+#endif
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
         if (ok)
             call_audio_.Process(pcm);
@@ -858,6 +867,9 @@ private:
         last_decode_core_ = xPortGetCoreID();
         decode_time_us_ += esp_timer_get_time() - started;
         ++decode_attempts_;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        decode_shape_us_ += esp_timer_get_time() - decoded;
+#endif
         if (!ok)
             ++decode_failures_;
         return ok;
@@ -931,6 +943,9 @@ private:
         std::uint64_t encode_us = 0, decode_us = 0, read_us = 0;
         unsigned read_n = 0;                     // 采集由工作任务推进，快照与清零都须持诊断锁。
         int encode_core = -1, decode_core = -1;  // 实际执行核，不由任务创建核推断。
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        std::uint64_t encode_shape_us = 0, decode_shape_us = 0;  // 诊断窗口内整形的累计耗时。
+#endif
         {
             std::lock_guard<std::mutex> trace_lock(decode_trace_mutex_);
             read_n = capture_reads_;
@@ -949,10 +964,16 @@ private:
             decode_us = decode_time_us_;
             decode_attempts_ = decode_failures_ = 0;
             decode_time_us_ = 0;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            encode_shape_us = encode_shape_us_;
+            encode_shape_us_ = 0;
+            decode_shape_us = decode_shape_us_;
+            decode_shape_us_ = 0;
+#endif
         }
         // 只限制已实测受影响的 Watcher UDP；其他板型与 RTC 沿用原有信息级统计。
         esp_log_level_t trace_level = ESP_LOG_INFO;
-#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && !CONFIG_UR_CALL_AUDIO_TRACE
         if (udp_mode_)
             trace_level = ESP_LOG_DEBUG;
 #endif
@@ -974,6 +995,12 @@ private:
             decode_failures, static_cast<unsigned>(downlink_.size()),
             static_cast<unsigned>(pcm.completed_playback_frames()),
             static_cast<unsigned>(pcm.pending_playback_frames()), audio_up_, audio_up_fail_);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        // 诊断：整形耗时单列，用于区分音频滤波与 Opus 编解码各自的开销。
+        ESP_LOGI(kTag, "call shape encode_avg_us=%llu decode_avg_us=%llu",
+                 static_cast<unsigned long long>(encode_n ? encode_shape_us / encode_n : 0),
+                 static_cast<unsigned long long>(decode_n ? decode_shape_us / decode_n : 0));
+#endif
         // 同时记录事件线程实际执行核与固定核；不能由编解码任务参数推断网络泵调度。
         ESP_LOG_LEVEL_LOCAL(trace_level, kTag,
                             "call codec cores encode=%d decode=%d poll=%d affinity=%d", encode_core,
@@ -1698,6 +1725,9 @@ private:
 #endif
     std::uint64_t audio_trace_at_ = 0;  // 本腿诊断窗口起点，仅媒体事件线程访问。
     std::uint64_t encode_time_us_ = 0, decode_time_us_ = 0;  // 算法实际累计墙钟耗时。
+#if CONFIG_UR_CALL_AUDIO_TRACE
+    std::uint64_t encode_shape_us_ = 0, decode_shape_us_ = 0;  // 诊断：其中音频整形占用的墙钟耗时。
+#endif
     unsigned encode_attempts_ = 0, decode_attempts_ = 0;  // 当前窗口实际处理帧数。
     unsigned encode_failures_ = 0, decode_failures_ = 0;  // 算法失败和网络失败独立记录。
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
