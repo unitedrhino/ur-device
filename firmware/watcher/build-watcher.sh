@@ -167,6 +167,11 @@ if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
     if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
       printf "CONFIG_UR_HUMAN_CALL_UDP_AV=y\n" >> sdkconfig
     fi
+    if [ "$UR_BOARD_NAME" = "sensecap-watcher" ]; then
+      # Watcher 改走 esp_new_jpeg 软件解码：ROM TJpgD 解 240x240 RGB565 约 200ms/帧，
+      # 与通话 AEC 并发时持续超过慢帧阈值；同场景软件解码实测 0 慢帧（2.14.704）。
+      printf "# CONFIG_JD_USE_ROM is not set\n" >> sdkconfig
+    fi
     # UDP AV 视频与音频共用信令任务，突发分片需要更大的 lwIP 接收邮箱，避免
     # 任务短时执行编解码时整帧缺片；仅视频形态启用，不改变纯音频默认值。
     printf "CONFIG_LWIP_UDP_RECVMBOX_SIZE=64\n" >> sdkconfig

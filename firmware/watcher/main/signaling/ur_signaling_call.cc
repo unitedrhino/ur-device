@@ -107,10 +107,10 @@ void SetHumanCallAudioProcessing(bool enable, [[maybe_unused]] bool use_aec = tr
         }
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         audio.EnableWakeWordDetection(false);
-#if CONFIG_UR_AI_SIGNALING_DEVICE_AEC || CONFIG_UR_SOFTWARE_AEC
-        // 人际通话按已编译的回采能力启用AEC，不依赖普通AI是否声明全双工能力。
+        // 人际通话必须显式启用AEC：唤醒词关闭后 AFE 的使能条件只剩 device_aec_enabled_，
+        // 若不在此置位，ApplyAfeControls 会在通话中主动 disable_aec，扬声器声音被麦克风
+        // 再次采集形成啸叫/回声（两台 Watcher 互拨实测）。无参考通道的板型在引擎内只告警。
         audio.EnableDeviceAec(use_aec);
-#endif
         audio.EnableLowLatencyCapture(true);  // 本地原生块及时交付，网络继续20ms Opus。
         audio.EnableVoiceProcessing(true);
         return;
@@ -124,9 +124,7 @@ void SetHumanCallAudioProcessing(bool enable, [[maybe_unused]] bool use_aec = tr
     if (app.GetDeviceState() != kDeviceStateIdle)
         return;
     audio.EnableVoiceProcessing(false);
-#if CONFIG_UR_AI_SIGNALING_DEVICE_AEC || CONFIG_UR_SOFTWARE_AEC
-    audio.EnableDeviceAec(previous_aec);
-#endif
+    audio.EnableDeviceAec(previous_aec);  // 与启用侧对称：恢复接管前的AEC状态。
     if (restore_wake)
         audio.EnableWakeWordDetection(true);
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
