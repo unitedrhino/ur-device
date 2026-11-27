@@ -9,7 +9,8 @@
 #   ENABLE_BT             是否启用蓝牙协议栈（默认 1；正式 Watcher 固件必须保持开启）
 #   ENABLE_UR_AI_E2E_TEST 是否嵌入语音测试音频并注册 ur_ai_e2e（默认 0）
 #   ENABLE_UR_AI_SIGNALING 语音会话是否走统一信令新版协议（默认 0）
-#   ENABLE_UR_AI_SIGNALING_DEVICE_AEC 是否声明设备侧软件回采 AEC（默认 0；需回灌实测后开启）
+#   ENABLE_UR_AI_SIGNALING_DEVICE_AEC 是否向平台声明设备侧软件回采 AEC（默认 0；需回灌实测后开启）。
+#     Watcher 不受此开关影响：板级固定编译软件回采 AEC 引擎路径（参考仍走硬件同步通道）。
 #   ENABLE_UR_AI_SIGNALING_WEBRTC 信令媒体走 WebRTC esp_peer（默认 0；48k/20ms）
 #   Watcher 固定采用 partitions/v2/32m-video.csv：OTA 6M、assets@0xE00000。
 #   旧 4M 分区设备不能通过普通 OTA 切换分区表，须先核实设备布局并使用受控迁移流程。
@@ -153,6 +154,11 @@ if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
   printf "CONFIG_UR_AI_SIGNALING=y\n" >> sdkconfig
   if [ "$ENABLE_UR_AI_SIGNALING_DEVICE_AEC" = "1" ]; then
     printf "CONFIG_UR_AI_SIGNALING_DEVICE_AEC=y\nCONFIG_UR_SOFTWARE_AEC=y\n" >> sdkconfig
+  elif [ "$UR_BOARD_NAME" = "sensecap-watcher" ]; then
+    # Watcher 板级 config.json 固定启用软件回采 AEC 引擎路径：通话开始时显式开启 AEC 的代码
+    # 由该宏编译，缺省关闭会让 AFE 在唤醒词停用后主动关闭 AEC。硬件同步参考（ES7243E 左声道）
+    # 优先于软件回采，参考来源不受本宏影响；向平台声明设备 AEC 仍由上方开关单独控制。
+    printf "# CONFIG_UR_AI_SIGNALING_DEVICE_AEC is not set\nCONFIG_UR_SOFTWARE_AEC=y\n" >> sdkconfig
   else
     printf "# CONFIG_UR_AI_SIGNALING_DEVICE_AEC is not set\n" >> sdkconfig
     printf "# CONFIG_UR_SOFTWARE_AEC is not set\n" >> sdkconfig
