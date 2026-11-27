@@ -173,13 +173,10 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         ;
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_HUMAN_CALL_UDP_AV
-    // 两台设备近距离对放时回授环路增益高，纯线性AEC（SR_HIGH_PERF 为语音识别设计，
-    // 无非线性抑制）消不净的残余回声会啸叫；人际通话改用面向语音通信的低开销AEC，
-    // 档位取库默认的强力档，比 VERYAGGR 多保留一些弱声双讲。
-    afe_config->aec_mode = AEC_MODE_VOIP_LOW_COST;
-    afe_config->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
-    ESP_LOGI(TAG, "Watcher AEC profile mode=%d nlp=%d", static_cast<int>(afe_config->aec_mode),
-             static_cast<int>(afe_config->aec_nlp_level));
+    // 同步硬件参考使用线性AEC，保留弱声双讲，避免非线性抑制截断近端语音。
+    afe_config->aec_mode = AEC_MODE_SR_HIGH_PERF;
+    afe_config->aec_nlp_level = AEC_NLP_LEVEL_NORMAL;
+    ESP_LOGI(TAG, "Watcher AEC profile mode=%d nlp=off", static_cast<int>(afe_config->aec_mode));
 #else
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
 #endif
