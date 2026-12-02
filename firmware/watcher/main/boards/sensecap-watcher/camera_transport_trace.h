@@ -48,6 +48,12 @@ public:
     ~CameraTransportTrace() { heap_caps_free(samples_); }
     // MarkFrame 标记已解析图像进入回调的时刻；不将其误当作传感器曝光时刻。
     void MarkFrame(int64_t received_us) { Record('F', received_us, received_us, 0, ESP_OK); }
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    // MarkSampleRequest 记录单帧命令的应答耗时和结果，不包含图像数据。
+    void MarkSampleRequest(int64_t begin, int64_t end, esp_err_t result) {
+        Record('S', begin, end, 0, result);
+    }
+#endif
     // Print 的 reset 清空并按需分配诊断环；普通导出在锁内复制、锁外打印，不阻塞 IO。
     void Print(bool reset) {
         std::vector<Sample> copy;  // 锁外输出的有限快照。
@@ -78,13 +84,13 @@ public:
     }
 
 private:
-    // Sample 使用主控微秒时钟，A/R 是查询/读取区间，F 是图像回调入口的时间点。
+    // Sample 使用主控微秒时钟，A/R 是查询/读取区间，F 是回调入口，S 是单帧命令区间。
     struct Sample {
         int64_t begin;   // 操作开始或回调进入时刻。
         int64_t end;     // 操作返回时刻，包含驱动内部等待。
         uint32_t bytes;  // 查询可用长度或本次读取长度，不保存图像内容。
         int32_t result;  // 原驱动错误码。
-        char kind;       // A 查询、R 读取、F 图像回调。
+        char kind;       // A 查询、R 读取、F 图像回调、S 单帧命令。
     };
     static constexpr size_t kCapacity = 128;  // 固定环上限，防止长期预览积累诊断数据。
     // Record 不改变驱动结果或调度；诊断关闭、未采集时立即返回。

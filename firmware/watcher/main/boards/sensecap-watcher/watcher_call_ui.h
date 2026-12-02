@@ -19,6 +19,9 @@
 #include "display/display.h"
 #include "lvgl_image.h"
 #include "ur_signaling_call.h"
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+#include "watcher_video_frame_trace.h"
+#endif
 
 namespace watcher {
 
@@ -81,6 +84,12 @@ private:
     /* TouchKeepAwake 限频唤醒息屏计时，避免每帧都转主任务。 */
     void TouchKeepAwake();
 
+    /* RepaintDirectFrameLocked 在显示锁内用当前帧重刷直写画面；
+     * 用于LVGL整屏重绘或视频短暂停流后恢复画面，避免通话中突然黑屏。 */
+    void RepaintDirectFrameLocked();
+    /* OnDirectRepaintTimer 周期性补刷直写画面；LVGL定时器上下文已持显示锁。 */
+    static void OnDirectRepaintTimer(lv_timer_t* timer);
+
     Display* display_ = nullptr;            // 显示出口，仅用于取主题与显示锁。
     std::function<void()> keep_awake_;      // 通话期间阻止息屏的板级回调。
     std::function<void(bool)> set_active_;  // 板级菜单让出/归位门禁。
@@ -113,11 +122,17 @@ private:
     std::unique_ptr<LvglAllocatedImage> current_frame_;  // 正在显示的帧，替换时回收到备用槽。
     std::mutex frame_mutex_;                             // 只保护待显示帧槽的交换。
     std::unique_ptr<LvglAllocatedImage> pending_frame_;  // 最新待上屏帧，旧帧被覆盖释放。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    video_trace::FrameTag pending_frame_trace_tag_;  // 待上屏RGB缓冲关联的压缩源帧键。
+#endif
     std::unique_ptr<LvglAllocatedImage> spare_frame_;    // 复用的第三个缓冲，避免每帧申请PSRAM。
     std::uint64_t frame_generation_ = 0;                 // 停流或结束后作废在途拷贝；由帧锁保护。
     std::uint64_t pending_frame_generation_ = 0;         // 待显示帧所属代次；由帧锁保护。
     std::uint64_t displayed_frame_generation_ = 0;       // 当前上屏帧代次；由显示锁保护。
-    bool frame_accepting_ = false;                       // 信令状态允许接收帧；由帧锁保护。
+    bool frame_accepting_ = false;                            // 信令状态允许接收帧；由帧锁保护。
+    bool direct_video_active_ = false;                        // 本通话已成功直写，保持LVGL图像控件隐藏。
+    bool direct_video_failed_ = false;                        // 本通话直写失败，固定回退LVGL避免逐帧等待。
+    lv_timer_t* direct_repaint_timer_ = nullptr;              // 直写画面周期补刷定时器，防整屏重绘后黑屏。
     std::atomic<bool> frame_scheduled_{false};           // 是否已有一次上屏转主任务在途。
     std::uint32_t displayed_frames_ = 0;                 // 当前通话窗口已交给LVGL的帧数。
     std::uint32_t dropped_frames_ = 0;                   // 待上屏槽已有最新帧时丢弃的重复拷贝数。

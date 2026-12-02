@@ -13,6 +13,9 @@
 
 #include "audio_service.h"
 #include "wake_words/custom_wake_word.h"
+#if CONFIG_UR_AFE_PAIR_TRACE
+#include "afe_pair_trace.h"
+#endif
 
 #define TAG "AfeAudioEngine"
 
@@ -173,10 +176,19 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         ;
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_HUMAN_CALL_UDP_AV
+#if CONFIG_UR_WATCHER_AEC_VOIP_EXP
+    // 真机对照：双机对放时线性AEC消不净的残余回声会互相回授啸叫，改用面向语音
+    // 通信的低开销模式并开启非线性抑制；单核占用随之升高，需同测相机出帧。
+    afe_config->aec_mode = AEC_MODE_VOIP_LOW_COST;
+    afe_config->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
+    ESP_LOGI(TAG, "Watcher AEC profile mode=%d nlp=%d", static_cast<int>(afe_config->aec_mode),
+             static_cast<int>(afe_config->aec_nlp_level));
+#else
     // 同步硬件参考使用线性AEC，保留弱声双讲，避免非线性抑制截断近端语音。
     afe_config->aec_mode = AEC_MODE_SR_HIGH_PERF;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_NORMAL;
     ESP_LOGI(TAG, "Watcher AEC profile mode=%d nlp=off", static_cast<int>(afe_config->aec_mode));
+#endif
 #else
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
 #endif
@@ -357,6 +369,13 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
     while (input_buffer_.size() >= chunk_size) {
+#if CONFIG_UR_AFE_PAIR_TRACE
+        // 仅记录即将原样送入AFE的板级同步双通道帧，不接触软件参考回采缓冲。
+        if ((bits & kVoiceProcessingEnabled) && codec_->input_reference() &&
+            codec_->input_channels() == 2) {
+            afe_pair_trace::CopyInput(input_buffer_.data(), chunk_size);
+        }
+#endif
         afe_iface_->feed(afe_data_, input_buffer_.data());
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
     }
@@ -563,11 +582,18 @@ void AfeAudioEngine::ApplyAfeControls() {
     if (codec_->input_reference()) {
         const bool enable_aec = (bits & kWakeWordEnabled) ||
                                 (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+#if CONFIG_UR_AFE_PAIR_TRACE
+        const int aec_result = enable_aec ? afe_iface_->enable_aec(afe_data_)
+                                          : afe_iface_->disable_aec(afe_data_);
+        ESP_LOGI(TAG, "AEC applied enable=%d result=%d voice=%d wake=%d", enable_aec, aec_result,
+                 !!(bits & kVoiceProcessingEnabled), !!(bits & kWakeWordEnabled));
+#else
         if (enable_aec) {
             afe_iface_->enable_aec(afe_data_);
         } else {
             afe_iface_->disable_aec(afe_data_);
         }
+#endif
     }
 }
 
@@ -662,6 +688,10 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
 }
 
 void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+#if CONFIG_UR_AFE_PAIR_TRACE
+    // 保存AFE处理后的原生fetch块；时间只标记取帧/复制窗口，不宣称与输入样本同刻对齐。
+    afe_pair_trace::CopyOutput(result->data, result->data_size / sizeof(int16_t));
+#endif
     if (output_reset_pending_.exchange(false)) {
         output_buffer_.clear();
     }

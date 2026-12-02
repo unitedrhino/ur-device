@@ -27,6 +27,7 @@
 #include <esp_timer.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <condition_variable>
@@ -56,12 +57,21 @@
 #include "ur_signaling_call_video.h"
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
 #include "watcher_udp_video_gate.h"
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+#include "boards/sensecap-watcher/watcher_video_frame_trace.h"
+#endif
 #endif
 #endif
 #include "ur_signaling_cipher.h"
 #include "ur_signaling_udp_port.h"
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
 #include "watcher_call_audio.h"
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+#include "watcher_call_howl.h"
+#if CONFIG_UR_AFE_PAIR_TRACE
+#include "audio/engines/afe_pair_trace.h"
+#endif
+#endif
 #endif
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
 #include "ur_av_probe.h"
@@ -520,6 +530,9 @@ public:
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
         call_audio_.Reset();
         call_capture_audio_.Reset();
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+        call_howl_.Reset();  // 新通话腿独立历史；启用失败在首次上行处上报。
+#endif
         ESP_LOGI(kTag, "Watcher call speech playback enabled");
 #endif
 #if CONFIG_UR_SOFTWARE_AEC && !CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
@@ -621,26 +634,78 @@ public:
                 continue;
             }
             last = now;
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+            auto& trace = watcher::video_trace::Ledger::Instance();
+            const uint64_t camera_take_us = static_cast<uint64_t>(esp_timer_get_time());
+            watcher::video_trace::FrameTag trace_tag;
+            bool trace_tagged = false;
+            const bool trace_frame = trace.MakeOutbound(camera_seq, camera_take_us, trace_tag);
+            if (trace_frame) {
+                trace_tagged = watcher::video_trace::AttachFrameTag(image, trace_tag) ==
+                               watcher::video_trace::TagStatus::kValid;
+                if (!trace_tagged)
+                    trace.Count(watcher::video_trace::Counter::kTagSkipped);
+            }
+#endif
             std::vector<std::vector<uint8_t>> fragments;
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+            const uint64_t send_started_us = static_cast<uint64_t>(esp_timer_get_time());
+#endif
             bool sealed;
             {
                 // JPEG整批先预留互不重叠的CTR序号，再允许音频分配新序号。
                 std::lock_guard<std::mutex> lock(udp_av_mutex_);
                 sealed = udp_channel_ && udp_channel_->jpeg(image.data(), image.size(), fragments);
             }
-            if (!sealed)
+            if (!sealed) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+                if (trace_frame)
+                    trace.RecordSend(trace_tag, trace_tagged, image.size(), 0, 0, 2,
+                                     send_started_us, esp_timer_get_time());
+#endif
                 continue;
+            }
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+            uint32_t fragments_sent = 0;
+            uint8_t send_result = 1;
+#endif
             for (const auto& fragment : fragments) {
-                if (udp_video_stop_.load())
+                if (udp_video_stop_.load()) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+                    send_result = 4;
+#endif
                     break;
+                }
                 bool ok;
                 {
                     std::lock_guard<std::mutex> lock(udp_port_mutex_);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+                    const uint64_t locked_at = esp_timer_get_time();  // 含发送中被抢占的持锁墙钟时间。
+#endif
                     ok = udp_port_.send(fragment);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+                    const uint64_t held_us = esp_timer_get_time() - locked_at;
+                    udp_video_port_hold_us_ += held_us;
+                    udp_video_port_hold_max_us_ = std::max(udp_video_port_hold_max_us_, held_us);
+                    ++udp_video_port_hold_count_;
+#endif
                 }
-                if (!ok)
+                if (!ok) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+                    send_result = 3;
+#endif
                     break;
+                }
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+                ++fragments_sent;
+#endif
             }
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+            if (trace_frame)
+                trace.RecordSend(trace_tag, trace_tagged, image.size(), fragments.size(),
+                                 fragments_sent, send_result, send_started_us,
+                                 static_cast<uint64_t>(esp_timer_get_time()));
+#endif
         }
 #endif
     }
@@ -679,6 +744,10 @@ public:
         udp_channel_ = std::make_unique<ur::device::UdpAV>(udp_cipher_, params.up, params.down);
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
         watcher_video_gate_.Reset();
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        watcher::video_trace::Ledger::Instance().BeginCall(
+            (static_cast<uint64_t>(esp_random()) << 32) | esp_random());
+#endif
 #endif
         state_ = PeerState::kConnecting;
         return true;
@@ -720,6 +789,9 @@ public:
         jpeg_output_.reset();
 #endif
         StopUdpVideo();
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+        watcher::video_trace::Ledger::Instance().EndCall();
+#endif
         udp_port_.close();
         udp_channel_.reset();
         udp_cipher_.clear();
@@ -831,11 +903,26 @@ private:
         ur::device::CallPeerPollScope receive_scope(state_ == PeerState::kConnected);
         peer_connection_loop(pc_);
     }
-    // EncodeCall 在Watcher人际上行抑制带外底噪，并记录整形和编码耗时。
+    // EncodeCall 在Watcher人际上行抑制带外底噪与诊断啸叫，并记录整形和编码耗时。
     bool EncodeCall(std::vector<int16_t>& pcm, std::vector<uint8_t>& opus) {
         const auto started = esp_timer_get_time();  // 只度量当前算法及抢占等待，不称为端到端延迟。
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
         call_capture_audio_.Process(pcm);
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+#if CONFIG_UR_AFE_PAIR_TRACE
+        std::array<int16_t, kIn16kSamples> before_howl;
+        const uint64_t trace_generation = afe_pair_trace::generation.load(std::memory_order_acquire);
+        const bool trace_howl = pcm.size() <= before_howl.size() &&
+            afe_pair_trace::state.load(std::memory_order_acquire) == afe_pair_trace::State::kRecording;
+        if (trace_howl)
+            std::copy(pcm.begin(), pcm.end(), before_howl.begin());
+#endif
+        call_howl_.Process(pcm);  // AFE输出之后、Opus编码之前进行实验性啸叫抑制。
+#if CONFIG_UR_AFE_PAIR_TRACE
+        if (trace_howl && call_howl_.Active())
+            afe_pair_trace::CopyHowlPair(before_howl.data(), pcm.data(), pcm.size(), trace_generation);
+#endif
+#endif
 #endif
 #if CONFIG_UR_CALL_AUDIO_TRACE
         const auto shaped = esp_timer_get_time();  // 诊断用：整形结束时刻，与编解码耗时分开统计。
@@ -988,18 +1075,28 @@ private:
             trace_level, kTag,
             "call audio span_ms=%llu encode_n=%u encode_avg_us=%llu decode_n=%u decode_avg_us=%llu "
             "encode_fail=%u decode_fail=%u wire_wait=%u play_done=%u play_pending=%u "
+            "play_lat_us_last=%lld play_lat_us_avg=%lld play_lat_us_max=%lld "
             "uplink_ok=%d uplink_fail=%d",
             static_cast<unsigned long long>(now - audio_trace_at_), encode_n,
             static_cast<unsigned long long>(encode_n ? encode_us / encode_n : 0), decode_n,
             static_cast<unsigned long long>(decode_n ? decode_us / decode_n : 0), encode_failures,
             decode_failures, static_cast<unsigned>(downlink_.size()),
             static_cast<unsigned>(pcm.completed_playback_frames()),
-            static_cast<unsigned>(pcm.pending_playback_frames()), audio_up_, audio_up_fail_);
+            static_cast<unsigned>(pcm.pending_playback_frames()),
+            static_cast<long long>(owner_.pcm_->playback_latency_last_us()),
+            static_cast<long long>(owner_.pcm_->playback_latency_avg_us()),
+            static_cast<long long>(owner_.pcm_->playback_latency_max_us()), audio_up_,
+            audio_up_fail_);
 #if CONFIG_UR_CALL_AUDIO_TRACE
         // 诊断：整形耗时单列，用于区分音频滤波与 Opus 编解码各自的开销。
         ESP_LOGI(kTag, "call shape encode_avg_us=%llu decode_avg_us=%llu",
                  static_cast<unsigned long long>(encode_n ? encode_shape_us / encode_n : 0),
                  static_cast<unsigned long long>(decode_n ? decode_shape_us / decode_n : 0));
+        ESP_LOGI(kTag, "call downlink received=%u overwritten=%u alloc_fail=%u high_water=%u",
+                 downlink_received_, downlink_overwrites_, downlink_allocation_failures_,
+                 downlink_high_water_);
+        downlink_received_ = downlink_overwrites_ = downlink_allocation_failures_ = 0;
+        downlink_high_water_ = static_cast<unsigned>(downlink_.size());
 #endif
         // 同时记录事件线程实际执行核与固定核；不能由编解码任务参数推断网络泵调度。
         ESP_LOG_LEVEL_LOCAL(trace_level, kTag,
@@ -1038,6 +1135,28 @@ private:
                 udp_decrypt_calls_,
                 static_cast<unsigned long long>(
                     udp_decrypt_calls_ ? udp_decrypt_us_ / udp_decrypt_calls_ : 0));
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            ESP_LOGI(kTag, "call rx lock_avg_us=%llu lock_max_us=%llu slowest_lock_us=%llu",
+                     static_cast<unsigned long long>(udp_receive_calls_ ?
+                         udp_receive_lock_us_ / udp_receive_calls_ : 0),
+                     static_cast<unsigned long long>(udp_receive_lock_max_us_),
+                     static_cast<unsigned long long>(udp_receive_slowest_lock_us_));
+            udp_receive_lock_us_ = udp_receive_lock_max_us_ = udp_receive_slowest_lock_us_ = 0;
+            uint64_t video_hold_us = 0, video_hold_max_us = 0;  // 短锁快照后再打印，避免阻塞视频任务。
+            unsigned video_hold_count = 0;
+            {
+                std::lock_guard<std::mutex> lock(udp_port_mutex_);
+                video_hold_us = udp_video_port_hold_us_;
+                video_hold_max_us = udp_video_port_hold_max_us_;
+                video_hold_count = udp_video_port_hold_count_;
+                udp_video_port_hold_us_ = udp_video_port_hold_max_us_ = 0;
+                udp_video_port_hold_count_ = 0;
+            }
+            ESP_LOGI(kTag, "call video port hold_n=%u hold_avg_us=%llu hold_max_us=%llu",
+                     video_hold_count,
+                     static_cast<unsigned long long>(video_hold_count ? video_hold_us / video_hold_count : 0),
+                     static_cast<unsigned long long>(video_hold_max_us));
+#endif
             udp_receive_us_ = udp_receive_max_us_ = udp_empty_us_ = udp_decrypt_us_ = 0;
             udp_receive_calls_ = udp_empty_calls_ = udp_decrypt_calls_ = 0;
         }
@@ -1318,11 +1437,23 @@ private:
         for (int i = 0; i < limit; ++i) {
             const auto receive_started = esp_timer_get_time();  // 包含实际socket调用及其调度等待。
             ur::device::ReceiveResult received;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            uint64_t receive_lock_us = 0;  // 锁前的墙钟等待单列，包含任务被抢占的时间。
+#endif
             {
                 std::lock_guard<std::mutex> lock(udp_port_mutex_);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+                receive_lock_us = esp_timer_get_time() - receive_started;
+#endif
                 received = udp_port_.receive(packet);
             }
             const auto receive_us = esp_timer_get_time() - receive_started;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            udp_receive_lock_us_ += receive_lock_us;
+            udp_receive_lock_max_us_ = std::max(udp_receive_lock_max_us_, receive_lock_us);
+            if (static_cast<uint64_t>(receive_us) > udp_receive_max_us_)
+                udp_receive_slowest_lock_us_ = receive_lock_us;
+#endif
             ++udp_receive_calls_;
             udp_receive_us_ += receive_us;
             udp_receive_max_us_ = std::max<uint64_t>(udp_receive_max_us_, receive_us);
@@ -1336,18 +1467,41 @@ private:
             const auto now = static_cast<uint64_t>(decrypt_started / 1000);
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
             // 已交付完整画面后短暂跳过视频包，为音频接收和采集保留处理时间。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            const bool video_packet = WatcherUdpVideoGate::IsVideoPacket(packet);
+            const bool dma_skip = jpeg_output_ && jpeg_output_->WaitingForDma() && video_packet;
+            const bool interval_skip = watcher_video_gate_.ShouldSkip(packet, now);
+            if (dma_skip || interval_skip) {
+                auto& trace = watcher::video_trace::Ledger::Instance();
+                trace.Count(watcher::video_trace::Counter::kVideoGateSkipped);
+                if (dma_skip) trace.Count(watcher::video_trace::Counter::kVideoDmaSkipped);
+                if (interval_skip) trace.Count(watcher::video_trace::Counter::kVideoIntervalSkipped);
+                continue;
+            }
+#else
             if ((jpeg_output_ && jpeg_output_->WaitingForDma() &&
                  WatcherUdpVideoGate::IsVideoPacket(packet)) ||
                 watcher_video_gate_.ShouldSkip(packet, now))
                 continue;
+#endif
 #endif
             bool valid;
             {
                 std::lock_guard<std::mutex> lock(udp_av_mutex_);
                 valid = udp_channel_->receive(packet, now, audio, image);
             }
+            const uint64_t reassembled_us = static_cast<uint64_t>(esp_timer_get_time());
             ++udp_decrypt_calls_;
-            udp_decrypt_us_ += esp_timer_get_time() - decrypt_started;
+            udp_decrypt_us_ += reassembled_us - decrypt_started;
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_VIDEO_FRAME_TRACE
+            auto& video_trace = watcher::video_trace::Ledger::Instance();
+            if (video_packet) {
+                video_trace.Count(valid ? watcher::video_trace::Counter::kVideoAcceptedFragments
+                                        : watcher::video_trace::Counter::kVideoRejectedPackets);
+                if (valid && !image.empty())
+                    video_trace.Count(watcher::video_trace::Counter::kVideoCompletedFrames);
+            }
+#endif
             if (!valid)
                 continue;
             if (!audio.empty()) {
@@ -1358,6 +1512,21 @@ private:
                 }
             }
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            watcher::video_trace::FrameTag received_tag;
+            if (!image.empty()) {
+                const uint32_t wire_bytes = static_cast<uint32_t>(image.size());
+                const auto tag_status = watcher::video_trace::ExtractFrameTag(image, received_tag);
+                if (tag_status == watcher::video_trace::TagStatus::kValid) {
+                    if (!video_trace.RecordReceive(received_tag, wire_bytes, reassembled_us))
+                        received_tag = {};
+                } else if (tag_status == watcher::video_trace::TagStatus::kMalformed) {
+                    video_trace.Count(watcher::video_trace::Counter::kMalformedMarkers);
+                } else if (tag_status == watcher::video_trace::TagStatus::kAbsent) {
+                    video_trace.Count(watcher::video_trace::Counter::kUnmarkedFrames);
+                }
+            }
+#endif
             if (!image.empty())
                 watcher_video_gate_.OnFrame(now);
 #endif
@@ -1375,7 +1544,11 @@ private:
                         jpeg_output_.reset();
                 }
                 if (jpeg_output_) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+                    jpeg_output_->Submit(std::move(image), received_tag);
+#else
                     jpeg_output_->Submit(std::move(image));
+#endif
                     if (jpeg_output_->Disabled())
                         owner_.remote_video_disabled_.store(true);
                 }
@@ -1501,16 +1674,29 @@ private:
         if (data == nullptr || size == 0) {
             return;
         }
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        ++self->downlink_received_;  // 仅统计已到达回调的音频帧，不记录音频内容。
+#endif
         PsramBuffer frame;
         if (!frame.Assign(data, size)) {
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            ++self->downlink_allocation_failures_;
+#endif
             return; /* PSRAM 不足直接丢帧保实时。 */
         }
         // UDP只暂存四个20ms包；持续拥塞时丢旧保实时，原WebRTC保持既有上限。
         const std::size_t limit = self->udp_mode_ ? 4 : kDownlinkLimit;
         if (self->downlink_.size() >= limit) {
+#if CONFIG_UR_CALL_AUDIO_TRACE
+            ++self->downlink_overwrites_;
+#endif
             self->downlink_.pop_front();
         }
         self->downlink_.push_back(std::move(frame));
+#if CONFIG_UR_CALL_AUDIO_TRACE
+        self->downlink_high_water_ = std::max(self->downlink_high_water_,
+                                               static_cast<unsigned>(self->downlink_.size()));
+#endif
     }
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
     /* OnVideoTrack 把 Annex-B NALU 喂解码渲染器（渲染器内部有界入队，满则丢旧）。 */
@@ -1661,6 +1847,9 @@ private:
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
     WatcherCallAudio call_audio_;  // 仅当前Watcher人际下行使用，随通话腿释放。
     WatcherCallCaptureAudio call_capture_audio_;  // 仅当前Watcher人际上行使用，与下行历史隔离。
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+    WatcherCallHowlSuppressor call_howl_;  // 诊断实验上行啸叫抑制，随通话腿释放。
+#endif
 #endif
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
     std::unique_ptr<UrCallJpegOutput> jpeg_output_;  // 最新帧解码器，慢帧永久停显到结束。
@@ -1676,6 +1865,10 @@ private:
     PsramBuffer answer_sdp_;
     /* downlink_ 缓存下行 opus 帧（回调写入 PSRAM，poll 消费）。 */
     std::deque<PsramBuffer> downlink_;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+    unsigned downlink_received_ = 0, downlink_overwrites_ = 0,
+             downlink_allocation_failures_ = 0, downlink_high_water_ = 0;  // 同一媒体线程的五秒队列诊断。
+#endif
     /* decode_in_ 为解码输入的复用暂存（Opus 单帧上限 1275 字节）。 */
     std::vector<std::uint8_t> decode_in_;
     /* audio_up_/audio_up_fail_ 为上行音频发送成功/失败计数（信令任务内读写）。 */
@@ -1688,6 +1881,13 @@ private:
              audio_sends_ = 0;       // 每个诊断窗口的实际调用次数。
     uint64_t udp_receive_us_ = 0, udp_receive_max_us_ = 0, udp_empty_us_ = 0,
              udp_decrypt_us_ = 0;  // socket等待、空读和协议校验分开，包含调度墙钟。
+#if CONFIG_UR_CALL_AUDIO_TRACE
+    uint64_t udp_receive_lock_us_ = 0;          // 当前窗口等待套接字锁的累计墙钟。
+    uint64_t udp_receive_lock_max_us_ = 0;      // 当前窗口最长取锁时间。
+    uint64_t udp_receive_slowest_lock_us_ = 0;  // 最慢收包操作中取锁所占时间。
+    uint64_t udp_video_port_hold_us_ = 0, udp_video_port_hold_max_us_ = 0;  // 视频持端口锁的墙钟统计。
+    unsigned udp_video_port_hold_count_ = 0;  // 由端口锁保护，按诊断窗口领取。
+#endif
     unsigned udp_receive_calls_ = 0, udp_empty_calls_ = 0,
              udp_decrypt_calls_ = 0;  // 每秒窗口内调用事实，不充当播放帧数。
     uint64_t udp_poll_at_us_ = 0, udp_poll_us_ = 0, udp_poll_max_us_ = 0,

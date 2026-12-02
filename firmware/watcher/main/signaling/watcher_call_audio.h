@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <vector>
 
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+
 // WatcherCallCaptureAudio 在AFE后抑制实录的低频及近8kHz残留，不放大弱音或截断语音。
 class WatcherCallCaptureAudio {
 public:
@@ -98,9 +102,11 @@ private:
     static constexpr float kA1 = -1.6692031429311929f;
     static constexpr float kA2 = 0.7166338735041575f;
     static constexpr float kRelease = 0.9979188352992993f;  // 30ms包络释放，逐样本恢复。
-    static constexpr float kMaxGain = 4.0f;                 // 弱人声的最大倍率，避免无限抬升底噪。
-    static constexpr float kPeak = 10000.0f;                // 为小扬声器保留模拟输出峰值余量。
-    float delay_1_ = 0.0f;                                  // 当前通话高通的第一个延迟状态。
-    float delay_2_ = 0.0f;                                  // 当前通话高通的第二个延迟状态。
-    float envelope_ = 0.0f;  // 峰值包络控制瞬态与弱语音之间的增益变化。
+    // 双机近距离对放时，自动增益会把AEC残余回声一起放大：4.0倍足以把回授推过振荡
+    // 阈值，形成1.5kHz啸叫。实测1.0倍（只衰减不放大）对放稳定，故不再向上放大。
+    static constexpr float kMaxGain = 1.0f;
+    static constexpr float kPeak = 10000.0f;  // 为小扬声器保留模拟输出峰值余量。
+    float delay_1_ = 0.0f;                    // 当前通话高通的第一个延迟状态。
+    float delay_2_ = 0.0f;                    // 当前通话高通的第二个延迟状态。
+    float envelope_ = 0.0f;                   // 峰值包络控制瞬态与弱语音之间的增益变化。
 };

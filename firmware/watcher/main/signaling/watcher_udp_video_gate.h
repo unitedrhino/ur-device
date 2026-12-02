@@ -25,7 +25,11 @@ public:
     void Reset() { last_frame_ms_ = 0; started_ = false; }
 
 private:
+#if CONFIG_UR_VIDEO_GATE_90
+    static constexpr std::uint64_t kIntervalMs = 90;  // 直写面板配合的接收节拍。
+#else
     static constexpr std::uint64_t kIntervalMs = 166;  // 本地处理不超过约六个完整帧每秒。
+#endif
     std::uint64_t last_frame_ms_ = 0;  // 最近一次成功组帧的单调时间。
     bool started_ = false;  // 首帧不等待，且区分零时刻与未开始。
 };

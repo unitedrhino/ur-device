@@ -124,11 +124,16 @@ public:
     ~SpiLcdDisplay();
     // Flush 将 area 区域的 px_map 像素分块发送；等待 DMA 完成后通知 LVGL 可重用缓冲。
     void Flush(const lv_area_t* area, uint8_t* px_map);
+    // SubmitDirectVideoFrame 复用16行内部DMA条带把像素直接写入面板；调用方须已持有显示锁。
+    bool SubmitDirectVideoFrame(const std::uint8_t* rgb565, int width, int height, int x,
+                                int y) override;
 
 private:
     uint8_t* dma_flush_buf_[2] = {nullptr,
                                   nullptr};  // 两块内部 DMA 缓冲，准备下一块与发送当前块并行。
     void* trans_sem_ = nullptr;         // 每块 DMA 发送完成信号量（on_color_trans_done）
+    uint8_t* direct_buf_ = nullptr;     // 通话视频直写用单块内部 DMA 条带（8行）。
+    void* direct_sem_ = nullptr;        // 直写条带完成信号量，由串接的面板回调给出。
 };
 
 // RGB LCD display

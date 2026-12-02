@@ -81,3 +81,55 @@ int main() {
             self.assertEqual(built.returncode, 0, built.stderr)
             result = subprocess.run([binary], text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_repeated_auth_failures_preserve_watcher_secret(self):
+        """回放连接失败和运行期断链两条真实分支，检查密钥保护及退避。"""
+        source = (ROOT / 'main/unitedrhino/ur_device.c').read_text()
+        loop = block(source, 'static void ur_device_task(')
+        start = loop.index('            if (auth_failures >= UR_AUTH_FAILURE_LIMIT) {')
+        end = loop.index('            vTaskDelay(pdMS_TO_TICKS(delay));', start)
+        first = loop[start:end + len('            vTaskDelay(pdMS_TO_TICKS(delay));')]
+        start = loop.index('        if (auth_failures >= UR_AUTH_FAILURE_LIMIT) {', end)
+        end = loop.index('        vTaskDelay(pdMS_TO_TICKS(delay));', start)
+        second = loop[start:end + len('        vTaskDelay(pdMS_TO_TICKS(delay));')]
+        code = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define pdMS_TO_TICKS(x) (x)
+enum { UR_AUTH_FAILURE_LIMIT=3 };
+int cleared=0, delayed=0;
+bool ur_bridge_clear_device_secret(){++cleared;return true;}
+uint32_t ur_next_retry_delay(size_t* index){++*index;return 30000;}
+void vTaskDelay(int ms){delayed+=ms;}
+void check(bool initial, bool forced){
+ int auth_failures=3; size_t retry_index=2; bool reconnect_requested=forced;
+ cleared=delayed=0;
+ do {
+  if(initial) {
+FIRST
+  } else {
+SECOND
+  }
+ } while(false);
+ assert(auth_failures==0);
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+ assert(cleared==0 && delayed==30000 && retry_index==3);
+#else
+ assert(cleared==1 && delayed==0 && retry_index==0);
+#endif
+}
+int main(){check(true,false);check(false,false);check(false,true);}
+'''.replace('FIRST', first).replace('SECOND', second)
+        with tempfile.TemporaryDirectory(prefix='watcher-auth-retain-') as directory:
+            for watcher in (0, 1):
+                binary = str(Path(directory) / f'auth-retain-{watcher}')
+                built = subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                                        f'-DCONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER={watcher}',
+                                        '-x', 'c++', '-', '-o', binary], input=code, text=True,
+                                       capture_output=True, timeout=30)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                result = subprocess.run([binary], text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

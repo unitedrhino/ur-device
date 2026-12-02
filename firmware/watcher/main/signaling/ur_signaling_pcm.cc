@@ -2,6 +2,7 @@
 #include "ur_signaling_pcm.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <utility>
 
 namespace ur::device {
@@ -100,6 +101,8 @@ bool UrSignalingPcm::write_frame(const std::vector<std::int16_t>& pcm, std::uint
     if (!buffered_.write_frame(pcm, epoch)) {
         return false;
     }
+    write_times_.push_back(esp_timer_get_time());  // 与接纳顺序一致，played 时出队。
+    if (write_times_.size() > 64) write_times_.pop_front();  // 防御：异常路径不无限增长。
     HandOffPendingPlayback();
     return true;
 }
@@ -135,6 +138,14 @@ void UrSignalingPcm::CollectDoneTickets() {
         const OutTicket& expected = tickets_out_.front();
         buffered_.played(expected.epoch, expected.ticket);
         tickets_out_.pop_front();
+        if (!write_times_.empty()) {
+            const std::int64_t latency = esp_timer_get_time() - write_times_.front();
+            write_times_.pop_front();
+            playback_latency_last_us_ = latency;
+            playback_latency_sum_us_ += latency;
+            ++playback_latency_count_;
+            if (latency > playback_latency_max_us_) playback_latency_max_us_ = latency;
+        }
     }
 }
 
@@ -148,12 +159,14 @@ void UrSignalingPcm::end_playback(std::uint64_t epoch) {
     audio_.ResetSignalingPlayback();
     buffered_.end_playback(epoch);
     tickets_out_.clear();
+    write_times_.clear();
 }
 
 void UrSignalingPcm::reset_playback_epochs() {
     buffered_.reset_playback_epochs();
     last_epoch_ = 0;
     tickets_out_.clear();
+    write_times_.clear();
 }
 
 bool UrSignalingPcm::playback_empty(std::uint64_t epoch) const {

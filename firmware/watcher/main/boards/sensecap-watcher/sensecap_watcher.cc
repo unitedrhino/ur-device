@@ -34,6 +34,12 @@ LV_FONT_DECLARE(font_material_symbols_20_4);
 #endif
 #include <ssid_manager.h>
 #include "sensecap_audio_codec.h"
+#if CONFIG_UR_AFE_PAIR_TRACE
+#include "audio/engines/afe_pair_trace.h"
+#endif
+#if CONFIG_UR_HOWL_BENCH_EXP
+#include "watcher_howl_bench.h"
+#endif
 #include "display/lcd_display.h"
 #include "application.h"
 #include "system_info.h"
@@ -48,6 +54,9 @@ LV_FONT_DECLARE(font_material_symbols_20_4);
 #endif
 
 #include <cstdlib>
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+#include "watcher_video_frame_trace.h"
+#endif
 
 /* 镜子任务由应用任务创建一次，通知唤醒后采集；关闭时停流并等待下次通知。
  * 开关只表示期望状态，快速退出重进不会创建第二个任务或被旧任务的清理覆盖。 */
@@ -139,6 +148,82 @@ static bool SetMirrorEnabled(Camera* camera, bool enabled) {
 #include "assets/lang_config.h"
 
 #define TAG "sensecap_watcher"
+
+#if CONFIG_UR_AFE_PAIR_TRACE
+// AfePairTraceTimingCrc 对时间字段按小端固定宽度编码，供主机校验逐块时间记录。
+static uint32_t AfePairTraceTimingCrc(const afe_pair_trace::StreamCapture& stream) {
+    uint32_t crc = 0;
+    const size_t blocks = stream.blocks.load(std::memory_order_acquire);
+    for (size_t i = 0; i < blocks; ++i) {
+        const auto& timing = stream.timings[i];
+        uint8_t record[20];
+        const uint64_t start = static_cast<uint64_t>(timing.start_us);
+        const uint64_t end = static_cast<uint64_t>(timing.end_us);
+        for (unsigned byte = 0; byte < 8; ++byte) {
+            record[byte] = static_cast<uint8_t>(start >> (byte * 8));
+            record[8 + byte] = static_cast<uint8_t>(end >> (byte * 8));
+        }
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            record[16 + byte] = static_cast<uint8_t>(timing.frames >> (byte * 8));
+        }
+        crc = esp_rom_crc32_le(crc, record, sizeof(record));
+    }
+    return crc;
+}
+
+// PrintAfePairTraceStream 在通话后分块输出一路PCM及独立块时序，不在AFE实时任务打印。
+static void PrintAfePairTraceStream(uint32_t id, uint64_t session, const char* stream_name,
+                                    const char* order, size_t channels,
+                                    const afe_pair_trace::StreamCapture& stream) {
+    const size_t frames = stream.frames.load(std::memory_order_acquire);
+    const size_t blocks = stream.blocks.load(std::memory_order_acquire);
+    const size_t bytes = frames * channels * sizeof(int16_t);
+    const auto* raw = reinterpret_cast<const uint8_t*>(stream.samples);
+    const uint32_t crc = bytes == 0 ? 0 : esp_rom_crc32_le(0, raw, bytes);
+    const uint32_t timing_crc = AfePairTraceTimingCrc(stream);
+    printf(
+        "[AFE_PAIR] BEGIN id=%08lx session=%llu stream=%s clock=esp_timer_us "
+        "rate=16000 channels=%u format=s16le order=%s frames=%u bytes=%u "
+        "crc=%08lx timing_crc=%08lx blocks=%u first_us=%lld last_us=%lld max_gap_us=%lld\n",
+        static_cast<unsigned long>(id), static_cast<unsigned long long>(session), stream_name,
+        static_cast<unsigned>(channels), order, static_cast<unsigned>(frames),
+        static_cast<unsigned>(bytes), static_cast<unsigned long>(crc),
+        static_cast<unsigned long>(timing_crc), static_cast<unsigned>(blocks),
+        static_cast<long long>(stream.first_us), static_cast<long long>(stream.last_us),
+        static_cast<long long>(stream.max_gap_us));
+
+    for (size_t block = 0; block < blocks; ++block) {
+        const auto& timing = stream.timings[block];
+        printf("[AFE_PAIR] TIME id=%08lx stream=%s block=%u start_us=%lld end_us=%lld frames=%u\n",
+               static_cast<unsigned long>(id), stream_name, static_cast<unsigned>(block),
+               static_cast<long long>(timing.start_us), static_cast<long long>(timing.end_us),
+               static_cast<unsigned>(timing.frames));
+        if ((block + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+
+    for (size_t offset = 0; offset < bytes; offset += 128) {
+        char hex[257];
+        const size_t count = std::min(size_t(128), bytes - offset);
+        constexpr char kHex[] = "0123456789abcdef";
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t value = raw[offset + i];
+            hex[i * 2] = kHex[value >> 4];
+            hex[i * 2 + 1] = kHex[value & 0x0f];
+        }
+        hex[count * 2] = '\0';
+        printf("[AFE_PAIR] DATA id=%08lx stream=%s offset=%u %s\n", static_cast<unsigned long>(id),
+               stream_name, static_cast<unsigned>(offset), hex);
+        if ((offset / 128) % 16 == 15) {
+            vTaskDelay(1);
+        }
+    }
+    printf("[AFE_PAIR] END id=%08lx stream=%s crc=%08lx timing_crc=%08lx\n",
+           static_cast<unsigned long>(id), stream_name, static_cast<unsigned long>(crc),
+           static_cast<unsigned long>(timing_crc));
+}
+#endif
 
 class CustomLcdDisplay : public SpiLcdDisplay {
     private:
@@ -1803,6 +1888,7 @@ private:
         };
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd4));
 
+
 #if CONFIG_UR_AI_SIGNALING && CONFIG_UR_AI_SIGNALING_WEBRTC
         /* esp_peer 本地自检已随产线形态裁剪（分区空间紧张，见 main/CMakeLists.txt
          * WEBRTC 分支注释）；需要时恢复 ur_signaling_webrtc_selftest.cc 编译与本命令。 */
@@ -1926,6 +2012,14 @@ private:
 #endif
                     printf("[UR_CALL_AUDIO] wake=%d processing=%d\n", audio.IsWakeWordRunning(),
                            audio.IsAudioProcessorRunning());
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+                    // 总量和最大连续块分别取证，不能用空闲总量替代DMA分配余量。
+                    printf("[UR_CALL_HEAP] dma_free=%u dma_largest=%u internal_free=%u internal_largest=%u\n",
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+#endif
                     return SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000)) == ESP_OK ? 0 : 1;
                 }
                 if (argc > 2 || (argc == 2 && strcmp(argv[1], "reset") != 0))
@@ -1945,6 +2039,247 @@ private:
             .context = this,
         };
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_perf));
+
+#if CONFIG_UR_AFE_PAIR_TRACE
+        // sig_aec布防两路有限缓存；串口大块导出须在通话结束后执行。
+        const esp_console_cmd_t cmd_sig_aec = {
+            .command = "sig_aec",
+            .help = "AFE input/output trace: sig_aec <record|status|stop|dump>",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                if (argc != 2) {
+                    printf("usage: sig_aec <record|status|stop|dump>\n");
+                    return 1;
+                }
+
+                const char* action = argv[1];
+                if (strcmp(action, "record") == 0) {
+                    auto& board = static_cast<SensecapWatcher&>(Board::GetInstance());
+                    auto* codec = board.GetAudioCodec();
+                    if (codec == nullptr || !codec->input_reference() ||
+                        codec->input_channels() != 2) {
+                        printf("[AFE_PAIR] FAIL hardware reference unavailable\n");
+                        return 1;
+                    }
+                    if (!afe_pair_trace::Start()) {
+                        printf("[AFE_PAIR] FAIL already recording or PSRAM allocation failed\n");
+                        return 1;
+                    }
+                    printf("[AFE_PAIR] ARMED max_frames=%u input_bytes=%u output_bytes=%u\n",
+                           static_cast<unsigned>(afe_pair_trace::kFrameCapacity),
+                           static_cast<unsigned>(afe_pair_trace::kInputMaxBytes),
+                           static_cast<unsigned>(afe_pair_trace::kOutputMaxBytes));
+                    return 0;
+                }
+
+                if (strcmp(action, "status") == 0) {
+                    printf(
+                        "[AFE_PAIR] STATE %s input_frames=%u input_blocks=%u "
+                        "output_frames=%u output_blocks=%u\n",
+                        afe_pair_trace::StateName(afe_pair_trace::GetState()),
+                        static_cast<unsigned>(afe_pair_trace::input.frames.load()),
+                        static_cast<unsigned>(afe_pair_trace::input.blocks.load()),
+                        static_cast<unsigned>(afe_pair_trace::output.frames.load()),
+                        static_cast<unsigned>(afe_pair_trace::output.blocks.load()));
+                    return 0;
+                }
+
+                if (strcmp(action, "stop") == 0) {
+                    if (!afe_pair_trace::Stop()) {
+                        printf("[AFE_PAIR] FAIL no active capture\n");
+                        return 1;
+                    }
+                    printf("[AFE_PAIR] STOPPED input_frames=%u output_frames=%u\n",
+                           static_cast<unsigned>(afe_pair_trace::input.frames.load()),
+                           static_cast<unsigned>(afe_pair_trace::output.frames.load()));
+                    return 0;
+                }
+
+                if (strcmp(action, "dump") != 0 ||
+                    afe_pair_trace::GetState() != afe_pair_trace::State::kComplete) {
+                    printf("[AFE_PAIR] FAIL stop or fill capture before dump\n");
+                    return 1;
+                }
+                if (afe_pair_trace::input.frames.load() == 0 &&
+                    afe_pair_trace::output.frames.load() == 0) {
+                    printf("[AFE_PAIR] FAIL empty capture\n");
+                    return 1;
+                }
+
+                const uint32_t id = esp_random();
+                const uint64_t session = afe_pair_trace::generation.load();
+                PrintAfePairTraceStream(id, session, "input", "mic,reference", 2,
+                                        afe_pair_trace::input);
+                PrintAfePairTraceStream(id, session, "output", "afe-output", 1,
+                                        afe_pair_trace::output);
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+                if (afe_pair_trace::howl.frames.load() != 0)
+                    PrintAfePairTraceStream(id, session, "howl", "before,after", 2,
+                                            afe_pair_trace::howl);
+                else
+                    printf("[AFE_PAIR] HOWL_UNAVAILABLE\n");
+#endif
+                return 0;
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_aec));
+#endif
+
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        // sig_video_trace 仅在显式布防时记账，实时视频任务不打印逐帧数据。
+        const esp_console_cmd_t cmd_sig_video_trace = {
+            .command = "sig_video_trace",
+            .help = "video frame trace: sig_video_trace <record|status|stop|dump>",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                using watcher::video_trace::Counter;
+                using watcher::video_trace::FrameRecord;
+                using watcher::video_trace::Ledger;
+                using watcher::video_trace::TraceStatus;
+                auto& trace = Ledger::Instance();
+                if (argc != 2) {
+                    printf("usage: sig_video_trace <record|status|stop|dump>\n");
+                    return 1;
+                }
+                const auto print_status = [](const TraceStatus& status) {
+                    // Xtensa 上 uint32_t 是 unsigned long；统一转 unsigned 保证格式匹配。
+                    const auto as_u = [](uint32_t value) { return static_cast<unsigned>(value); };
+                    printf(
+                        "[VIDEO_TRACE] STATE armed=%u in_call=%u local_session=%016llx "
+                        "remote_session=%016llx records=%u\n",
+                        as_u(status.armed), as_u(status.in_call),
+                        static_cast<unsigned long long>(status.local_session_id),
+                        static_cast<unsigned long long>(status.remote_session_id),
+                        as_u(status.records));
+                    printf(
+                        "[VIDEO_TRACE] COUNTERS tag_skipped=%u gate_skip_packets=%u "
+                        "dma_skip_packets=%u interval_skip_packets=%u "
+                        "video_accepted_fragments=%u video_complete_frames=%u "
+                        "video_rejected_packets=%u decode_queue_overwrites=%u "
+                        "malformed_markers=%u unmarked_frames=%u "
+                        "remote_session_mismatches=%u decode_failures=%u decode_expired=%u "
+                        "ui_overwrites=%u ui_rejected=%u display_overwrites=%u "
+                        "record_overwrites=%u draw_remote_evaluated=%u draw_remote_selected=%u "
+                        "draw_remote_direct=%u draw_remote_fallback=%u\n",
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kTagSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoGateSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoDmaSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoIntervalSkipped)]),
+                        as_u(status
+                                 .counters[static_cast<uint8_t>(Counter::kVideoAcceptedFragments)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoCompletedFrames)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoRejectedPackets)]),
+                        as_u(
+                            status.counters[static_cast<uint8_t>(Counter::kDecodeQueueOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kMalformedMarkers)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUnmarkedFrames)]),
+                        as_u(status.counters[static_cast<uint8_t>(
+                            Counter::kRemoteSessionMismatches)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDecodeFailures)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDecodeExpired)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUiOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUiRejected)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDisplayOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kRecordOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteEvaluated)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteSelected)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteDirect)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteFallback)]));
+                };
+                const char* action = argv[1];
+                if (strcmp(action, "record") == 0) {
+                    const uint64_t session =
+                        (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+                    if (!trace.Arm(session)) {
+                        printf("[VIDEO_TRACE] FAIL already armed or PSRAM allocation failed\n");
+                        return 1;
+                    }
+                    printf(
+                        "[VIDEO_TRACE] ARMED rows=%u jpeg_limit=%u tag_bytes=%u "
+                        "arm_both_diagnostic_watchers=1\n",
+                        static_cast<unsigned>(watcher::video_trace::kRecordCapacity),
+                        static_cast<unsigned>(watcher::video_trace::kMaxJpegBytes),
+                        static_cast<unsigned>(watcher::video_trace::kTagBytes));
+                    return 0;
+                }
+                if (strcmp(action, "status") == 0) {
+                    print_status(trace.GetStatus());
+                    return 0;
+                }
+                if (strcmp(action, "stop") == 0) {
+                    if (!trace.Stop()) {
+                        printf("[VIDEO_TRACE] FAIL no active capture\n");
+                        return 1;
+                    }
+                    print_status(trace.GetStatus());
+                    return 0;
+                }
+                const auto status = trace.GetStatus();
+                if (strcmp(action, "dump") != 0 || status.armed) {
+                    printf("[VIDEO_TRACE] FAIL stop capture before dump\n");
+                    return 1;
+                }
+                printf(
+                    "[VIDEO_TRACE] BEGIN clock=local_esp_timer_us "
+                    "cross_device_subtraction=invalid lcd_dma_is_not_glass_visibility=1\n");
+                print_status(status);
+                printf(
+                    "[VIDEO_TRACE] LEGEND send=1ok,2seal_failed,3fragment_failed,4stopped "
+                    "decode=1expired,2failed,3ok ui=1rejected,2covered,3lvgl_source,4not_shown\n");
+                for (uint32_t index = 0; index < status.records; ++index) {
+                    FrameRecord row;
+                    if (!trace.CopyRecord(index, row))
+                        continue;
+                    // Xtensa 的 uint32_t 是 unsigned long，导出前统一收窄为 unsigned。
+                    const auto as_u = [](uint32_t value) { return static_cast<unsigned>(value); };
+                    printf(
+                        "[VIDEO_TRACE] FRAME dir=%s session=%016llx camera_frame=%u "
+                        "tagged=%u bytes=%u fragments=%u sent=%u send_result=%u "
+                        "camera_take_us=%llu send_start_us=%llu send_end_us=%llu "
+                        "receive_complete_us=%llu queue_us=%llu queue_overwrite_us=%llu "
+                        "decode_start_us=%llu decode_end_us=%llu decode_result=%u "
+                        "ui_callback_us=%llu ui_pending_us=%llu ui_commit_us=%llu ui_result=%u "
+                        "lcd_render_us=%llu refresh_ready_us=%llu flush_callback_us=%llu "
+                        "flush_wait_us=%llu draw_direct_us=%llu lcd_flush_start_us=%llu lcd_dma_complete_us=%llu "
+                        "events=%04x\n",
+                        row.direction == 0 ? "tx" : "rx",
+                        static_cast<unsigned long long>(row.session_id), as_u(row.frame_id),
+                        as_u(row.tagged), as_u(row.image_bytes), as_u(row.fragments),
+                        as_u(row.fragments_sent), as_u(row.send_result),
+                        static_cast<unsigned long long>(row.camera_take_us),
+                        static_cast<unsigned long long>(row.send_started_us),
+                        static_cast<unsigned long long>(row.send_finished_us),
+                        static_cast<unsigned long long>(row.receive_complete_us),
+                        static_cast<unsigned long long>(row.queue_submit_us),
+                        static_cast<unsigned long long>(row.queue_overwritten_us),
+                        static_cast<unsigned long long>(row.decode_started_us),
+                        static_cast<unsigned long long>(row.decode_finished_us),
+                        as_u(row.decode_result),
+                        static_cast<unsigned long long>(row.ui_callback_us),
+                        static_cast<unsigned long long>(row.ui_pending_us),
+                        static_cast<unsigned long long>(row.ui_committed_us), as_u(row.ui_result),
+                        static_cast<unsigned long long>(row.lcd_render_started_us),
+                        static_cast<unsigned long long>(row.refresh_ready_us),
+                        static_cast<unsigned long long>(row.flush_callback_total_us),
+                        static_cast<unsigned long long>(row.flush_wait_total_us),
+                        static_cast<unsigned long long>(row.draw_direct_total_us),
+                        static_cast<unsigned long long>(row.lcd_flush_started_us),
+                        static_cast<unsigned long long>(row.lcd_dma_complete_us), as_u(row.events));
+                    if ((index + 1) % 16 == 0)
+                        vTaskDelay(1);
+                }
+                printf("[VIDEO_TRACE] END\n");
+                return 0;
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_video_trace));
+#endif
 
         /* sig_mirror 与菜单共用显示任务中的状态机，避免调试入口与用户页面状态分离。 */
         const esp_console_cmd_t cmd_sig_mirror = {
@@ -2137,10 +2472,28 @@ private:
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_ask));
 #endif
 
+#if CONFIG_UR_HOWL_BENCH_EXP
+        // 独立数字基准不接入通话、麦克风或扬声器，供诊断固件受控比对。
+        const esp_console_cmd_t cmd_sig_howl_bench = {
+            .command = "sig_howl_bench",
+            .help = "howl benchmark: begin <papr> <phpr> <pnpr> | data <base64> | end",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                static WatcherHowlBench bench;
+                return bench.Command(argc, argv);
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_howl_bench));
+#endif
+
         /* sig_pcm：串口流式注入 16k/单声道调试 PCM，用于无人在场的语音轮次验收：
          * sig_chat 建会话 + sig_listen 开麦后，begin → 多行 base64（≤200字符/行）→ end
          * 按 AFE 10ms 块节奏注入。语料经串口传输不进固件分区（app 分区已无余量）。 */
-#if CONFIG_UR_AI_SIGNALING_WEBRTC
+#if CONFIG_UR_AI_SIGNALING_WEBRTC && !CONFIG_UR_AFE_PAIR_TRACE
+        /* AFE实体采样诊断构建隐藏sig_pcm，避免注入帧混入物理硬件双通道记录。 */
         /* AudioService 的 InjectMicInput/SignalingCaptureEnabled 只在 WebRTC 形态编译；
          * UDP 信令形态没有该调试注入通道，命令必须同门禁，否则 signaling flavor 编译失败。 */
         const esp_console_cmd_t cmd_sig_pcm = {

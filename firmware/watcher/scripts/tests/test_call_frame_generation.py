@@ -56,10 +56,11 @@ struct LvglAllocatedImage: LvglImage {
 struct Display {};
 struct DisplayLockGuard { explicit DisplayLockGuard(Display*){} explicit operator bool() const{return true;} };
 void lv_image_set_src(void*,void*) {} void lv_obj_add_flag(void*,int) {}
+void lv_obj_invalidate(void*) {}
 struct Application { std::vector<std::function<void()>> tasks; static Application& GetInstance(){static Application a;return a;} void Schedule(std::function<void()> f){tasks.push_back(std::move(f));} };
 struct UrSignalingCall { enum class UiState {Hidden,Connecting,Active,Ended}; };
 struct WatcherCallUi {
- Display display_storage; Display* display_=&display_storage; void* remote_image_=this;
+ Display display_storage; Display* display_=&display_storage; void* remote_image_=this; void* screen_=this;
  std::unique_ptr<LvglAllocatedImage> current_frame_,pending_frame_,spare_frame_; std::mutex frame_mutex_;
  std::uint64_t frame_generation_=0,pending_frame_generation_=0,displayed_frame_generation_=0;
  bool frame_accepting_=true;

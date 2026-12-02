@@ -21,6 +21,9 @@
 #include <vector>
 
 #include "board.h"
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+#include "boards/sensecap-watcher/watcher_video_frame_trace.h"
+#endif
 
 #define TAG "LcdDisplay"
 
@@ -77,8 +80,17 @@ static void CopyMirrorPreviewRow(const uint8_t* source, uint8_t* target, size_t 
 static int32_t EvaluateMirrorPreview(lv_draw_unit_t* base, lv_draw_task_t* task) {
     const auto* image = lv_draw_task_get_image_dsc(task);  // 非图像任务返回空指针。
     const auto* source = image ? static_cast<const lv_image_dsc_t*>(image->src) : nullptr;
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    const bool remote_frame = source && (source->header.flags & LV_IMAGE_FLAGS_USER2);
+    if (remote_frame)
+        watcher::video_trace::Ledger::Instance().Count(watcher::video_trace::Counter::kDrawRemoteEvaluated);
+#endif
     if (image && source && (source->header.flags & (LV_IMAGE_FLAGS_USER1 | LV_IMAGE_FLAGS_USER2)) &&
         IsDirectWatcherImage(image, &task->area)) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (remote_frame)
+            watcher::video_trace::Ledger::Instance().Count(watcher::video_trace::Counter::kDrawRemoteSelected);
+#endif
         task->preference_score = 0;
         task->preferred_draw_unit_id = base->idx;
     }
@@ -101,7 +113,16 @@ static int32_t DispatchMirrorPreview(lv_draw_unit_t* base, lv_layer_t* layer) {
     const bool mirror = (source->header.flags & LV_IMAGE_FLAGS_USER1) != 0;
     const bool direct = layer->color_format == LV_COLOR_FORMAT_RGB565 &&
                         IsDirectWatcherImage(image, &task->area);  // 标记图像可直接写入。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    if (!mirror && (source->header.flags & LV_IMAGE_FLAGS_USER2))
+        watcher::video_trace::Ledger::Instance().Count(
+            direct ? watcher::video_trace::Counter::kDrawRemoteDirect
+                   : watcher::video_trace::Counter::kDrawRemoteFallback);
+#endif
     if (direct) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        const int64_t direct_started_us = esp_timer_get_time();
+#endif
         lv_area_t area;  // 同时受图像范围、脏区与当前层缓冲边界限制的目标区域。
         if (lv_area_intersect(&area, &task->area, &task->clip_area) &&
             lv_area_intersect(&area, &area, &layer->buf_area)) {
@@ -121,6 +142,11 @@ static int32_t DispatchMirrorPreview(lv_draw_unit_t* base, lv_layer_t* layer) {
                 target += layer->draw_buf->header.stride;
             }
         }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (!mirror && (source->header.flags & LV_IMAGE_FLAGS_USER2))
+            watcher::video_trace::Ledger::Instance().RecordDirectDrawTime(
+                direct_started_us, esp_timer_get_time());
+#endif
     } else {
         if (!mirror) {
             // 远端图像若出现缩放、透明度或裁剪，保留 LVGL 原语义而不误用镜像缓存。
@@ -363,16 +389,21 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     // Watcher使用内部DMA条带缓冲，绘制模式始终按条带容量刷新，避免要求整帧内存。
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
     const bool full_frame = false;  // 通话远端240×240只刷新脏区，避免整帧渲染无关区域。
-#if CONFIG_UR_SOFTWARE_AEC && CONFIG_UR_HUMAN_CALL_UDP_AV
-    // 64KiB数据缓存与软件回采共用内部SRAM，12行双缓冲为相机DMA及AI重连留出约19KiB。
-    constexpr int render_rows = 12;
+#if CONFIG_UR_VIDEO_PSRAM_DRAW_EXP
+    // 诊断实验：240行PSRAM双缓冲让一次刷新覆盖远端240×240脏区，跳过多批调度；
+    // flush仍把每16行转入内部DMA条带，不要求PSRAM直接DMA。
+    constexpr int render_rows = 240;
+    constexpr bool psram_draw = true;
 #else
-    // 其余Watcher构建保留24行双缓冲，远端240×240画面分10批刷新。
+    // UDP通话读取硬件同步参考，不分配软件参考环；24行双缓冲把240×240远端画面
+    // 从20批降到10批，与Codex定版的显示吞吐一致（实测单帧刷新约-23%）。
     constexpr int render_rows = 24;
+    constexpr bool psram_draw = false;
 #endif
 #else
     const bool full_frame = false;  // 其余 SPI 板保持现有条带配置。
     constexpr int render_rows = 16;  // 其他 SPI 板保留原有16行绘制批次。
+    constexpr bool psram_draw = false;
 #endif
     // 注册显示与替换回调必须在同一把锁内，避免首帧已发送却更换完成回调。
     DisplayLockGuard initialization_lock(this);
@@ -395,8 +426,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
         .color_format = LV_COLOR_FORMAT_RGB565,
         .flags =
             {
-                .buff_dma = !full_frame,
-                .buff_spiram = full_frame,
+                .buff_dma = !full_frame && !psram_draw,
+                .buff_spiram = full_frame || psram_draw,
                 .sw_rotate = 0,
                 .swap_bytes = !full_frame,
                 .full_refresh = full_frame,
@@ -409,6 +440,58 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
         ESP_LOGE(TAG, "Failed to add display");
         return;
     }
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    // 通话视频直写：partial 模式下没有 full_frame 的条带资源，这里自建8行内部DMA
+    // 缓冲与完成信号；面板完成回调串接后仍调用lv_display_flush_ready服务LVGL刷新。
+    direct_buf_ = static_cast<uint8_t*>(
+        heap_caps_malloc(240u * 8u * sizeof(uint16_t),
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+    direct_sem_ = xSemaphoreCreateBinary();
+    if (direct_buf_ != nullptr && direct_sem_ != nullptr) {
+        const esp_lcd_panel_io_callbacks_t direct_cbs = {
+            .on_color_trans_done = [](esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*,
+                                      void* context) -> bool {
+                auto* self = static_cast<SpiLcdDisplay*>(context);
+                BaseType_t woken = pdFALSE;
+                if (self->direct_sem_ != nullptr)
+                    xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(self->direct_sem_), &woken);
+                if (self->display_ != nullptr)
+                    lv_display_flush_ready(self->display_);
+                return woken == pdTRUE;
+            },
+        };
+        ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(panel_io_, &direct_cbs, this));
+        ESP_LOGI(TAG, "direct video staging ready");
+    } else {
+        ESP_LOGW(TAG, "direct video staging unavailable");
+        if (direct_buf_ != nullptr) {
+            heap_caps_free(direct_buf_);
+            direct_buf_ = nullptr;
+        }
+        if (direct_sem_ != nullptr) {
+            vSemaphoreDelete(static_cast<SemaphoreHandle_t>(direct_sem_));
+            direct_sem_ = nullptr;
+        }
+    }
+#endif
+
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    lv_display_add_event_cb(display_, [](lv_event_t*) {
+        watcher::video_trace::Ledger::Instance().RecordLcdRenderStart(esp_timer_get_time());
+    }, LV_EVENT_RENDER_START, nullptr);
+    lv_display_add_event_cb(display_, [](lv_event_t*) {
+        watcher::video_trace::Ledger::Instance().RecordRefreshReady(esp_timer_get_time());
+    }, LV_EVENT_REFR_READY, nullptr);
+    lv_display_add_event_cb(display_, [](lv_event_t* event) {
+        const auto code = lv_event_get_code(event);
+        if (code != LV_EVENT_FLUSH_START && code != LV_EVENT_FLUSH_FINISH &&
+            code != LV_EVENT_FLUSH_WAIT_START && code != LV_EVENT_FLUSH_WAIT_FINISH)
+            return;
+        const bool waiting = code == LV_EVENT_FLUSH_WAIT_START || code == LV_EVENT_FLUSH_WAIT_FINISH;
+        const bool start = code == LV_EVENT_FLUSH_START || code == LV_EVENT_FLUSH_WAIT_START;
+        watcher::video_trace::Ledger::Instance().RecordFlushTiming(waiting, start, esp_timer_get_time());
+    }, LV_EVENT_ALL, nullptr);
+#endif
 
     if (full_frame) {
         for (auto& buffer : dma_flush_buf_) {
@@ -460,6 +543,14 @@ SpiLcdDisplay::~SpiLcdDisplay() {
             heap_caps_free(buffer);
             buffer = nullptr;
         }
+    }
+    if (direct_buf_ != nullptr) {
+        heap_caps_free(direct_buf_);
+        direct_buf_ = nullptr;
+    }
+    if (direct_sem_ != nullptr) {
+        vSemaphoreDelete(static_cast<SemaphoreHandle_t>(direct_sem_));
+        direct_sem_ = nullptr;
     }
     if (trans_sem_ != nullptr) {
         vSemaphoreDelete(static_cast<SemaphoreHandle_t>(trans_sem_));
@@ -513,7 +604,12 @@ void SpiLcdDisplay::Flush(const lv_area_t* area, uint8_t* px_map) {
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
     // 局部刷新可能包含多个脏区，最后一块完成才代表本次预览呈现结束。
     if (lv_display_flush_is_last(display_)) {
-        RecordPreviewFlush(started_us, esp_timer_get_time(), copy_us, submit_us, wait_us);
+        const int64_t completed_us = esp_timer_get_time();
+        RecordPreviewFlush(started_us, completed_us, copy_us, submit_us, wait_us);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        watcher::video_trace::Ledger::Instance().RecordLcdDmaComplete(
+            static_cast<uint64_t>(started_us), static_cast<uint64_t>(completed_us));
+#endif
     }
 #else
     (void)started_us;
@@ -522,6 +618,50 @@ void SpiLcdDisplay::Flush(const lv_area_t* area, uint8_t* px_map) {
     (void)wait_us;
 #endif
     lv_display_flush_ready(display_);
+}
+
+// SubmitDirectVideoFrame 把一帧RGB565像素按16行条带直接提交面板，绕过LVGL绘制调度。
+// 复用Flush的内部DMA缓冲与完成信号量；调用方必须已持有显示锁，帧在返回前保持有效。
+bool SpiLcdDisplay::SubmitDirectVideoFrame(const std::uint8_t* rgb565, int width, int height,
+                                           int x, int y) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    if (rgb565 == nullptr || width <= 0 || height <= 0 || x < 0 || y < 0 ||
+        x + width > width_ || y + height > height_ || direct_buf_ == nullptr ||
+        direct_sem_ == nullptr || width > 240) {
+        return false;
+    }
+    constexpr int kStripRows = 8;  // 单块内部DMA条带高度；越大传输次数越少但占用内部RAM。
+    const size_t row_bytes = static_cast<size_t>(width) * sizeof(std::uint16_t);
+    auto semaphore = static_cast<SemaphoreHandle_t>(direct_sem_);
+    for (int row = 0; row < height; row += kStripRows) {
+        const int rows = std::min(kStripRows, height - row);
+        for (int index = 0; index < rows; ++index) {
+            std::memcpy(direct_buf_ + static_cast<size_t>(index) * row_bytes,
+                        rgb565 + static_cast<size_t>(row + index) * row_bytes, row_bytes);
+        }
+        lv_draw_sw_rgb565_swap(direct_buf_, static_cast<std::uint32_t>(width) * rows);
+        // 清掉可能残留的LVGL刷新完成信号，再提交本条带。
+        while (xSemaphoreTake(semaphore, 0) == pdTRUE) {
+        }
+        if (esp_lcd_panel_draw_bitmap(panel_, x, y + row, x + width, y + row + rows, direct_buf_) !=
+            ESP_OK) {
+            ESP_LOGE(TAG, "direct video draw failed row=%d", row);
+            return false;
+        }
+        if (xSemaphoreTake(semaphore, pdMS_TO_TICKS(100)) != pdTRUE) {
+            ESP_LOGE(TAG, "direct video wait timeout row=%d", row);
+            return false;
+        }
+    }
+    return true;
+#else
+    (void)rgb565;
+    (void)width;
+    (void)height;
+    (void)x;
+    (void)y;
+    return false;
+#endif
 }
 
 // RGB LCD implementation

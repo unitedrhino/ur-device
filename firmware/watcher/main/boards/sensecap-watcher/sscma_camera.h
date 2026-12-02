@@ -14,6 +14,8 @@
 #include <esp_jpeg_dec.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <mbedtls/base64.h>
 
 #include "camera.h"
@@ -74,6 +76,16 @@ private:
     uint16_t stream_h_ = 416;
     std::mutex stream_mutex_;  // 串行化单拍与流共用的 JPEG 解码器
     std::atomic<bool> jpeg_only_{false};  // UDP视频直送相机JPEG，不承担RGB解码和本地预览。
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    std::mutex sample_lifecycle_mutex_;  // 保护采样任务句柄及启停，防止并发通知已退出的任务。
+    std::mutex sample_command_mutex_;  // 串行化实验采样与停流，防止停流后重新启动采样。
+    int64_t sample_requested_us_ = 0;  // 最近一次实验采样请求时间，由采样命令锁保护。
+    TaskHandle_t sample_task_ = nullptr;  // 单帧采样任务，仅在实验JPEG流期间存在。
+    SemaphoreHandle_t sample_stopped_ = nullptr;  // 任务退出后才能停止相机并释放屏障。
+    std::atomic<bool> sample_stop_{true};  // 停流时唤醒采样任务并阻止新的采样请求。
+    // RunSampleTask 在独立任务等待取帧通知并执行有超时的采样命令。
+    void RunSampleTask();
+#endif
     std::atomic<uint32_t> stream_frame_interval_ms_{0};  // 通话期间采样最小间隔，0表示不限速。
     std::atomic<int64_t> stream_last_published_us_{0};  // 最近一次完成JPEG发布的单调时钟。
     size_t stream_jpeg_size_ = 0;  // 最近完整JPEG长度，由stream_mutex_保护。

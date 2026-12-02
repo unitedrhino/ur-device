@@ -95,7 +95,7 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
     sscma_client_config.io_expander = io_exp_handle;
     sscma_client_config.flags.reset_use_expander = BSP_SSCMA_CLIENT_RST_USE_EXPANDER;
 
-    dma_io_ = std::make_unique<CameraDmaIo>(sscma_client_io_handle_);
+    dma_io_ = std::make_unique<CameraDmaIo>(sscma_client_io_handle_, &jpeg_only_);
     transport_trace_ = std::make_unique<CameraTransportTrace>(dma_io_.get(), &streaming_);
     sscma_client_new(transport_trace_.get(), &sscma_client_config, &sscma_client_handle_);
 
@@ -983,6 +983,10 @@ void SscmaCamera::SendRawCommand(const char* command) {
 // StartStream 本地镜子连续采样 240 图像，省去无关推理；独立视频仍从 416 推理流启动。
 // 保留既有本地模型与单拍、待机检测配置，所有回调按实际 JPEG 尺寸交付。
 void SscmaCamera::StartStream() {
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    std::lock_guard<std::mutex> lifecycle_lock(sample_lifecycle_mutex_);
+    std::lock_guard<std::mutex> command_lock(sample_command_mutex_);
+#endif
     if (sscma_client_handle_ == nullptr || streaming_.exchange(true))
         return;
     if (!EnsureStreamBuffers()) {
@@ -1001,15 +1005,41 @@ void SscmaCamera::StartStream() {
         return;
     }
     // 镜子不消费识别结果，直接连续 SAMPLE 减少相机芯片侧的帧间等待。
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    const bool single_sample = jpeg_only_.load();
+    const esp_err_t start_result = local_preview
+        ? sscma_client_sample(sscma_client_handle_, single_sample ? 1 : -1)
+        : sscma_client_invoke(sscma_client_handle_, -1, false, true);
+    sample_requested_us_ = single_sample ? esp_timer_get_time() : 0;
+#else
     const esp_err_t start_result =
         local_preview
             ? sscma_client_sample(sscma_client_handle_, -1)
             : sscma_client_invoke(sscma_client_handle_, -1, false, true);  // 视频保留原取帧方式。
+#endif
     if (start_result != ESP_OK) {
         ESP_LOGW(TAG, "stream start failed: %d", static_cast<int>(start_result));
         streaming_.store(false);
         return;
     }
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    if (single_sample) {
+        sample_stopped_ = xSemaphoreCreateBinary();
+        sample_stop_.store(false);
+        if (sample_stopped_ == nullptr ||
+            xTaskCreate([](void* arg) { static_cast<SscmaCamera*>(arg)->RunSampleTask(); },
+                        "sscma_sample", 4096, this, 4, &sample_task_) != pdPASS) {
+            sample_stop_.store(true);
+            if (sample_stopped_ != nullptr) vSemaphoreDelete(sample_stopped_);
+            sample_stopped_ = nullptr;
+            sample_task_ = nullptr;
+            streaming_.store(false);
+            sscma_client_break(sscma_client_handle_);
+            ESP_LOGW(TAG, "single sample worker unavailable");
+            return;
+        }
+    }
+#endif
     ESP_LOGI(TAG, "preview stream started sensor_option=%d mode=%s", sensor_option,
              local_preview ? "sample" : "invoke");
 }
@@ -1017,6 +1047,19 @@ void SscmaCamera::StartStream() {
 // StopStream 用 AT+BREAK 中止连续图像流；streaming_ 清空后 Capture 回到按需单拍，
 // 避免退出镜子/视频后协处理器仍持续推理占带宽。
 void SscmaCamera::StopStream() {
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    // 退出期间阻止取帧方通知失效句柄；等待前不持命令锁，避免阻塞采样任务退出。
+    std::lock_guard<std::mutex> lifecycle_lock(sample_lifecycle_mutex_);
+    if (sample_task_ != nullptr) {
+        sample_stop_.store(true);
+        xTaskNotifyGive(sample_task_);
+        xSemaphoreTake(sample_stopped_, portMAX_DELAY);
+        vSemaphoreDelete(sample_stopped_);
+        sample_stopped_ = nullptr;
+        sample_task_ = nullptr;
+    }
+    std::lock_guard<std::mutex> command_lock(sample_command_mutex_);
+#endif
     if (sscma_client_handle_ == nullptr || !streaming_.exchange(false)) return;
     sscma_client_break(sscma_client_handle_);
     jpeg_only_.store(false);
@@ -1055,8 +1098,50 @@ void SscmaCamera::SetStreamFrameInterval(uint32_t interval_ms) {
         stream_last_published_us_.store(0, std::memory_order_relaxed);
 }
 
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+// RunSampleTask 等消费者取走帧后请求下一帧；超时重试防止丢帧后永久停滞。
+void SscmaCamera::RunSampleTask() {
+    while (!sample_stop_.load()) {
+        const uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        if (sample_stop_.load()) break;
+        std::lock_guard<std::mutex> command_lock(sample_command_mutex_);
+        const int64_t now = esp_timer_get_time();
+        if (!sample_stop_.load() && streaming_.load() && jpeg_only_.load() &&
+            (notified != 0 || now - sample_requested_us_ >= 1000000)) {
+            sample_requested_us_ = now;
+            const esp_err_t result = sscma_client_sample(sscma_client_handle_, 1);
+            if (transport_trace_)
+                transport_trace_->MarkSampleRequest(now, esp_timer_get_time(), result);
+            if (result != ESP_OK)
+                ESP_LOGW(TAG, "single sample request failed: %d", static_cast<int>(result));
+        }
+    }
+    xSemaphoreGive(sample_stopped_);
+    vTaskDelete(nullptr);
+}
+#endif
+
 // TakeStreamJPEG 与相机回调共享锁，只复制当前已完成JPEG；解码和网络发送均在锁外。
 bool SscmaCamera::TakeStreamJPEG(std::vector<uint8_t>& jpeg, uint32_t& sequence) {
+#if CONFIG_UR_CAMERA_SINGLE_SAMPLE_EXP
+    bool received = false;
+    {
+        std::lock_guard<std::mutex> lock(stream_mutex_);
+        const auto current = stream_seq_.load(std::memory_order_acquire);
+        if (jpeg_only_.load() && current != sequence && stream_jpeg_size_) {
+            jpeg.assign(jpeg_data_.buf, jpeg_data_.buf + stream_jpeg_size_);
+            sequence = current;
+            received = true;
+        }
+    }
+    // 句柄在启停锁内使用，停流等待任务退出期间不得向已释放任务发送通知。
+    if (received) {
+        std::lock_guard<std::mutex> lifecycle_lock(sample_lifecycle_mutex_);
+        if (sample_task_ != nullptr && !sample_stop_.load())
+            xTaskNotifyGive(sample_task_);
+    }
+    return received;
+#else
     std::lock_guard<std::mutex> lock(stream_mutex_);
     const auto current = stream_seq_.load(std::memory_order_acquire);
     if (!jpeg_only_.load() || current == sequence || !stream_jpeg_size_)
@@ -1064,6 +1149,7 @@ bool SscmaCamera::TakeStreamJPEG(std::vector<uint8_t>& jpeg, uint32_t& sequence)
     jpeg.assign(jpeg_data_.buf, jpeg_data_.buf + stream_jpeg_size_);
     sequence = current;
     return true;
+#endif
 }
 
 std::expected<std::string, std::string> SscmaCamera::UploadJpegMultipart(
