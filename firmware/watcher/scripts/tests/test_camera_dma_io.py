@@ -16,6 +16,7 @@ class CameraDmaIoTest(unittest.TestCase):
         body = header[header.index("class CameraDmaIo final"):]
         source = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -57,8 +58,23 @@ int main() {
         consumed+=size;return ESP_OK;
     };
     {
-        CameraDmaIo io(&inner);
+        std::atomic<bool> jpeg_only{false};
+        CameraDmaIo io(&inner, &jpeg_only);
         assert(io.handle==inner.handle && allocations==1);
+        consumed=0;total=20000;size_t available=0;
+        assert(io.available(&io,&available)==ESP_OK && available==20000);
+        jpeg_only=true;
+#if CONFIG_UR_CAMERA_READ_CAP_EXP
+        assert(io.available(&io,&available)==ESP_OK && available==8184);
+        std::vector<uint8_t> chunk(available);
+        assert(io.read(&io,chunk.data(),available)==ESP_OK && consumed==8184 && calls==2);
+        assert(io.available(&io,&available)==ESP_OK && available==8184);
+        jpeg_only=false;
+        assert(io.available(&io,&available)==ESP_OK && available==11816);
+#else
+        assert(io.available(&io,&available)==ESP_OK && available==20000);
+        jpeg_only=false;
+#endif
         for(const size_t length:{1,2,3,4,4092,4095,4114,8190,65536}) {
             consumed=calls=0;total=length;
             std::vector<uint8_t> output(length+2,0xEE);
@@ -88,10 +104,13 @@ int main() {
         output.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output) as directory:
             binary = Path(directory) / "dma-io"
-            compiled = subprocess.run([
-                compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=undefined,bounds", "-x", "c++", "-", "-o", str(binary),
-            ], input=source, text=True, capture_output=True)
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            completed = subprocess.run([str(binary)], capture_output=True)
-            self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
+            for enabled in (0, 1):
+                with self.subTest(experiment=enabled):
+                    compiled = subprocess.run([
+                        compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                        f"-DCONFIG_UR_CAMERA_READ_CAP_EXP={enabled}",
+                        "-fsanitize=undefined,bounds", "-x", "c++", "-", "-o", str(binary),
+                    ], input=source, text=True, capture_output=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                    completed = subprocess.run([str(binary)], capture_output=True)
+                    self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))

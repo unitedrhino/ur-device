@@ -15,6 +15,7 @@
 #include <driver/uart.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <cJSON.h>
 #include <atomic>
@@ -39,6 +40,10 @@
 #include "esp_video.h"
 #include "ur_device.h"
 #include "wifi_manager.h"
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+#include "ur_network.h"
+#include "ur_serial_provision.h"
+#endif
 
 #define TAG "esp_sparkbot"
 
@@ -136,6 +141,10 @@ private:
     esp_timer_handle_t ur_motion_timer_ = nullptr;
     bool ur_motion_priority_ = true;  // 停止/新运动优先于灯光排队，最迟下一周期输出。
     int ur_pending_light_ = 3;        // 待发送底盘灯效；零表示无待发灯光。
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+    // 串口换网的独占启动标志；该阶段没有常规网络与协议，按键不得再切换聊天。
+    std::atomic<bool> serial_network_flow_{false};
+#endif
 
     /* 运动指令执行时长上限：物模型行为未定义时长参数，语音控制按固定时长运动后自停，
      * 避免断链或漏发停止导致坦克持续运动。 */
@@ -173,6 +182,11 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+            if (serial_network_flow_) {
+                return;
+            }
+#endif
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
                 return;
@@ -791,6 +805,25 @@ private:
 
     /* 联网成功后启动联犀 MQTT 设备任务（动态注册/物模型上报/控制），与 Watcher 板同模式。 */
     virtual void StartNetwork() override {
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 事务恢复必须先于 SsidManager 建缓存；独占换网由串口模块接管临时 STA，不启动常规网络栈。
+        const auto mode = ur_network_boot();
+        if (mode != UR_NETWORK_NORMAL) {
+            serial_network_flow_ = true;
+            if (mode == UR_NETWORK_HALT) {
+                // 存储恢复失败时停止联网，不能绕过恢复去配网或改写凭据。
+                ESP_LOGE(TAG, "network change record unrecoverable; networking stopped");
+                GetDisplay()->ShowNotification("配置恢复失败，请重启重试", 180000);
+                return;
+            }
+            GetDisplay()->ShowNotification("等待串口写入 Wi-Fi", 180000);
+            if (!ur_serial_network_start() &&
+                ur_network_fail(UR_NETWORK_ERROR_NETWORK) == UR_NETWORK_ROLLBACK) {
+                esp_restart();
+            }
+            return;
+        }
+#endif
         WifiBoard::StartNetwork();
         ur_device_task_start();
     }
@@ -887,6 +920,10 @@ public:
         InitializeTools();
 #if CONFIG_UR_AI_E2E_TEST
         InitializeTestConsole();
+#endif
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 正式固件没有串口 REPL，由串口换网独占输入；失败只关闭换网入口，不影响其他功能。
+        (void)ur_serial_provision_start();
 #endif
         GetBacklight()->RestoreBrightness();
     }

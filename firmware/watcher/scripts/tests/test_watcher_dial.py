@@ -78,7 +78,7 @@ int main() {
   revision = model.Revision();
   touch(MenuTarget::Back);
   assert(!model.ApplyContacts(revision, 0, 4, false, true));
-  model.Handle(MenuInput::LongPress, 1);
+  touch(MenuTarget::Settings);
   assert(model.Page() == MenuPage::Main);
   // 滑动不改变活动对话的音量，也不能选中危险操作确认。
   model = MenuModel{};

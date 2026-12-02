@@ -29,8 +29,17 @@ LV_FONT_DECLARE(font_material_symbols_20_4);
 #if CONFIG_UR_BLE_PROVISION
 #include "ur_ble_provision.h"
 #endif
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+#include "ur_serial_provision.h"
+#endif
 #include <ssid_manager.h>
 #include "sensecap_audio_codec.h"
+#if CONFIG_UR_AFE_PAIR_TRACE
+#include "audio/engines/afe_pair_trace.h"
+#endif
+#if CONFIG_UR_HOWL_BENCH_EXP
+#include "watcher_howl_bench.h"
+#endif
 #include "display/lcd_display.h"
 #include "application.h"
 #include "system_info.h"
@@ -45,6 +54,9 @@ LV_FONT_DECLARE(font_material_symbols_20_4);
 #endif
 
 #include <cstdlib>
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+#include "watcher_video_frame_trace.h"
+#endif
 
 /* 镜子任务由应用任务创建一次，通知唤醒后采集；关闭时停流并等待下次通知。
  * 开关只表示期望状态，快速退出重进不会创建第二个任务或被旧任务的清理覆盖。 */
@@ -125,6 +137,9 @@ static bool SetMirrorEnabled(Camera* camera, bool enabled) {
 #if CONFIG_UR_AI_SIGNALING_WEBRTC
 #include "ur_signaling_call.h"
 #include "ur_signaling_protocol.h"
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+#include "ur_signaling_call_video.h"
+#endif
 #include "watcher_call_ui.h"
 #endif
 #include <nvs_flash.h>
@@ -133,6 +148,82 @@ static bool SetMirrorEnabled(Camera* camera, bool enabled) {
 #include "assets/lang_config.h"
 
 #define TAG "sensecap_watcher"
+
+#if CONFIG_UR_AFE_PAIR_TRACE
+// AfePairTraceTimingCrc 对时间字段按小端固定宽度编码，供主机校验逐块时间记录。
+static uint32_t AfePairTraceTimingCrc(const afe_pair_trace::StreamCapture& stream) {
+    uint32_t crc = 0;
+    const size_t blocks = stream.blocks.load(std::memory_order_acquire);
+    for (size_t i = 0; i < blocks; ++i) {
+        const auto& timing = stream.timings[i];
+        uint8_t record[20];
+        const uint64_t start = static_cast<uint64_t>(timing.start_us);
+        const uint64_t end = static_cast<uint64_t>(timing.end_us);
+        for (unsigned byte = 0; byte < 8; ++byte) {
+            record[byte] = static_cast<uint8_t>(start >> (byte * 8));
+            record[8 + byte] = static_cast<uint8_t>(end >> (byte * 8));
+        }
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            record[16 + byte] = static_cast<uint8_t>(timing.frames >> (byte * 8));
+        }
+        crc = esp_rom_crc32_le(crc, record, sizeof(record));
+    }
+    return crc;
+}
+
+// PrintAfePairTraceStream 在通话后分块输出一路PCM及独立块时序，不在AFE实时任务打印。
+static void PrintAfePairTraceStream(uint32_t id, uint64_t session, const char* stream_name,
+                                    const char* order, size_t channels,
+                                    const afe_pair_trace::StreamCapture& stream) {
+    const size_t frames = stream.frames.load(std::memory_order_acquire);
+    const size_t blocks = stream.blocks.load(std::memory_order_acquire);
+    const size_t bytes = frames * channels * sizeof(int16_t);
+    const auto* raw = reinterpret_cast<const uint8_t*>(stream.samples);
+    const uint32_t crc = bytes == 0 ? 0 : esp_rom_crc32_le(0, raw, bytes);
+    const uint32_t timing_crc = AfePairTraceTimingCrc(stream);
+    printf(
+        "[AFE_PAIR] BEGIN id=%08lx session=%llu stream=%s clock=esp_timer_us "
+        "rate=16000 channels=%u format=s16le order=%s frames=%u bytes=%u "
+        "crc=%08lx timing_crc=%08lx blocks=%u first_us=%lld last_us=%lld max_gap_us=%lld\n",
+        static_cast<unsigned long>(id), static_cast<unsigned long long>(session), stream_name,
+        static_cast<unsigned>(channels), order, static_cast<unsigned>(frames),
+        static_cast<unsigned>(bytes), static_cast<unsigned long>(crc),
+        static_cast<unsigned long>(timing_crc), static_cast<unsigned>(blocks),
+        static_cast<long long>(stream.first_us), static_cast<long long>(stream.last_us),
+        static_cast<long long>(stream.max_gap_us));
+
+    for (size_t block = 0; block < blocks; ++block) {
+        const auto& timing = stream.timings[block];
+        printf("[AFE_PAIR] TIME id=%08lx stream=%s block=%u start_us=%lld end_us=%lld frames=%u\n",
+               static_cast<unsigned long>(id), stream_name, static_cast<unsigned>(block),
+               static_cast<long long>(timing.start_us), static_cast<long long>(timing.end_us),
+               static_cast<unsigned>(timing.frames));
+        if ((block + 1) % 32 == 0) {
+            vTaskDelay(1);
+        }
+    }
+
+    for (size_t offset = 0; offset < bytes; offset += 128) {
+        char hex[257];
+        const size_t count = std::min(size_t(128), bytes - offset);
+        constexpr char kHex[] = "0123456789abcdef";
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t value = raw[offset + i];
+            hex[i * 2] = kHex[value >> 4];
+            hex[i * 2 + 1] = kHex[value & 0x0f];
+        }
+        hex[count * 2] = '\0';
+        printf("[AFE_PAIR] DATA id=%08lx stream=%s offset=%u %s\n", static_cast<unsigned long>(id),
+               stream_name, static_cast<unsigned>(offset), hex);
+        if ((offset / 128) % 16 == 15) {
+            vTaskDelay(1);
+        }
+    }
+    printf("[AFE_PAIR] END id=%08lx stream=%s crc=%08lx timing_crc=%08lx\n",
+           static_cast<unsigned long>(id), stream_name, static_cast<unsigned long>(crc),
+           static_cast<unsigned long>(timing_crc));
+}
+#endif
 
 class CustomLcdDisplay : public SpiLcdDisplay {
     private:
@@ -143,7 +234,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             bool busy;  // OTA 或相机占用时拒绝进入菜单。
             int volume;  // 进入菜单时的实际设置。
             int brightness;  // 进入菜单时的实际背光。
-            bool charging;  // 电源页区分 USB 重启与电池关机。
+            bool charging;  // 输入时的供电状态快照。
             bool confirm_network = false;  // 云端请求只打开确认页，不自动执行。
             int touch_index = -1;  // 非负值为触摸选中的行，仍经应用任务检查资源占用。
             uint32_t input_epoch = 0;     // 输入所属的表盘、AI或通话显示阶段。
@@ -345,6 +436,19 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             }
         }
 
+        // MenuFont 在菜单小字库低内存创建失败时回退主题资源字体。空指针会让LVGL
+        // 回退默认大字体，把表盘左侧提示与模式名按宽度截成一个字；只在首次失败记录日志。
+        const lv_font_t* MenuFont(const LvglTheme* theme) {
+            if (menu_small_font_ && menu_small_font_->font() != nullptr)
+                return menu_small_font_->font();
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                ESP_LOGE(TAG, "menu font unavailable; fallback to theme text font");
+            }
+            return theme->text_font() ? theme->text_font()->font() : nullptr;
+        }
+
         // LayoutStatusText 将空闲提示放在左侧功能名称下方，原对话状态沿用底部区域。
         void LayoutStatusText(bool dial_home) {
             if (!status_bar_ || !notification_label_) return;
@@ -352,7 +456,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             lv_obj_set_size(status_bar_, dial_home ? 180 : 260, dial_home ? 86 : 48);
             lv_obj_align(status_bar_, dial_home ? LV_ALIGN_TOP_LEFT : LV_ALIGN_TOP_MID,
                          dial_home ? 48 : 0, dial_home ? 266 : 292);
-            lv_obj_set_style_text_font(notification_label_, dial_home ? menu_small_font_->font()
+            lv_obj_set_style_text_font(notification_label_, dial_home ? MenuFont(theme)
                 : theme->text_font()->font(), 0);
             lv_obj_set_width(notification_label_, dial_home ? 180 : 250);
             lv_obj_set_height(notification_label_, dial_home ? 86 : LV_SIZE_CONTENT);
@@ -431,7 +535,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             }
             const auto* theme =
                 static_cast<LvglTheme*>(current_theme_);  // 主题释放前SetTheme也会重绑隐藏视图。
-            dial_view_.SetFonts(theme->text_font()->font(), menu_small_font_->font(),
+            dial_view_.SetFonts(theme->text_font()->font(), MenuFont(theme),
                                 theme->large_icon_font()->font(), &lv_font_montserrat_48);
             const std::string network =
                 shown_network_.blocked ? "配置存储异常，请重启"
@@ -776,7 +880,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
         }
         // PostTouch 将经板级互斥检查的触摸输入交回唯一显示任务。
         void PostTouch(size_t index, uint32_t revision, bool busy, int volume, int brightness, bool charging) {
-            if (!menu_events_ || index > watcher::TouchBackIndex) return;
+            if (!menu_events_ || index > static_cast<size_t>(watcher::MenuTarget::Reboot)) return;
             MenuEvent event{watcher::MenuInput::Click, false, busy, volume, brightness, charging};
             event.input_epoch = input_epoch_.load();
             event.touch_index = static_cast<int>(index);
@@ -808,7 +912,7 @@ class CustomLcdDisplay : public SpiLcdDisplay {
             if (menu_page_.screen) lv_obj_set_style_text_font(menu_page_.screen, text_font, 0);
             if (display_) lv_obj_set_style_text_font(lv_display_get_layer_top(display_), text_font, 0);
             if (dial_view_.Screen())
-                dial_view_.SetFonts(text_font, menu_small_font_->font(),
+                dial_view_.SetFonts(text_font, MenuFont(static_cast<LvglTheme*>(theme)),
                                     static_cast<LvglTheme*>(theme)->large_icon_font()->font(),
                                     &lv_font_montserrat_48, refresh_fonts);
             ApplySkinColors();
@@ -1094,6 +1198,8 @@ private:
     esp_lcd_panel_io_handle_t touch_io_ = nullptr;  // 触摸通信句柄随板实例存活。
     esp_lcd_touch_handle_t touch_ = nullptr;  // 不额外创建显示驱动。
     std::atomic<bool> screen_asleep_{false};  // 首次唤醒手势不触发业务动作。
+    // USB 供电下的"关闭电源"只关背光保持可唤醒；此标记让首个滚轮或触摸恢复屏幕。
+    std::atomic<bool> soft_power_off_{false};
     std::atomic<bool> network_flow_{false};  // 独占换网期间禁止普通按钮业务和息屏。
     std::string network_confirmation_id_;  // 当前确认页关联请求，仅应用任务读写。
     button_driver_t* btn_driver_ = nullptr;
@@ -1344,6 +1450,11 @@ private:
             if (!display_)
                 return;
             power_save_timer_->WakeUp();
+            // USB 供电的"关闭电源"只关背光保持可唤醒；首个滚轮动作恢复屏幕但不执行业务。
+            if (soft_power_off_.exchange(false)) {
+                GetBacklight()->RestoreBrightness();
+                return;
+            }
             ur_network_status_t status{};
             ur_network_status(&status);
             // 受理阶段也可能遇到存储故障，不能只在独占启动模式提供恢复入口。
@@ -1435,9 +1546,22 @@ private:
                 /* 本地亮度变更立即上报物模型，避免平台读到旧值。 */
                 ur_device_request_report();
                 break;
-            case watcher::MenuAction::Power:
-                if (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0) app.Reboot();
-                else { IoExpanderSetLevel(BSP_PWR_LCD, 0); IoExpanderSetLevel(BSP_PWR_SYSTEM, 0); }
+            case watcher::MenuAction::Power: {
+                // USB 供电时断开系统电源会让整块板子失去响应，滚轮与触摸都无法唤醒，
+                // 只能拔插数据线；这一路径与省电超时关机保持一致，仅关背光保持可唤醒。
+                const bool usb_powered = (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0);
+                if (usb_powered) {
+                    ESP_LOGI(TAG, "power off on USB supply; backlight off, knob wakes");
+                    soft_power_off_.store(true);
+                    GetBacklight()->SetBrightness(0);
+                } else {
+                    IoExpanderSetLevel(BSP_PWR_LCD, 0);
+                    IoExpanderSetLevel(BSP_PWR_SYSTEM, 0);
+                }
+                break;
+            }
+            case watcher::MenuAction::Reboot:
+                app.Reboot();
                 break;
             case watcher::MenuAction::Reset:
                 ur_bridge_clear_device_info();
@@ -1564,6 +1688,11 @@ private:
         esp_lcd_touch_read_data(touch_);
         vTaskDelay(pdMS_TO_TICKS(100));
         display_->AttachTouch(touch_, [this]() {
+            // USB 供电的"关闭电源"只关背光：首个接触恢复屏幕并吞掉本次动作。
+            if (soft_power_off_.exchange(false)) {
+                GetBacklight()->RestoreBrightness();
+                return true;
+            }
             const bool asleep = screen_asleep_.load();
             Application::GetInstance().Schedule([this]() { power_save_timer_->WakeUp(); });
             return asleep;
@@ -1759,6 +1888,7 @@ private:
         };
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd4));
 
+
 #if CONFIG_UR_AI_SIGNALING && CONFIG_UR_AI_SIGNALING_WEBRTC
         /* esp_peer 本地自检已随产线形态裁剪（分区空间紧张，见 main/CMakeLists.txt
          * WEBRTC 分支注释）；需要时恢复 ur_signaling_webrtc_selftest.cc 编译与本命令。 */
@@ -1882,6 +2012,14 @@ private:
 #endif
                     printf("[UR_CALL_AUDIO] wake=%d processing=%d\n", audio.IsWakeWordRunning(),
                            audio.IsAudioProcessorRunning());
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+                    // 总量和最大连续块分别取证，不能用空闲总量替代DMA分配余量。
+                    printf("[UR_CALL_HEAP] dma_free=%u dma_largest=%u internal_free=%u internal_largest=%u\n",
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+#endif
                     return SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000)) == ESP_OK ? 0 : 1;
                 }
                 if (argc > 2 || (argc == 2 && strcmp(argv[1], "reset") != 0))
@@ -1901,6 +2039,247 @@ private:
             .context = this,
         };
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_perf));
+
+#if CONFIG_UR_AFE_PAIR_TRACE
+        // sig_aec布防两路有限缓存；串口大块导出须在通话结束后执行。
+        const esp_console_cmd_t cmd_sig_aec = {
+            .command = "sig_aec",
+            .help = "AFE input/output trace: sig_aec <record|status|stop|dump>",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                if (argc != 2) {
+                    printf("usage: sig_aec <record|status|stop|dump>\n");
+                    return 1;
+                }
+
+                const char* action = argv[1];
+                if (strcmp(action, "record") == 0) {
+                    auto& board = static_cast<SensecapWatcher&>(Board::GetInstance());
+                    auto* codec = board.GetAudioCodec();
+                    if (codec == nullptr || !codec->input_reference() ||
+                        codec->input_channels() != 2) {
+                        printf("[AFE_PAIR] FAIL hardware reference unavailable\n");
+                        return 1;
+                    }
+                    if (!afe_pair_trace::Start()) {
+                        printf("[AFE_PAIR] FAIL already recording or PSRAM allocation failed\n");
+                        return 1;
+                    }
+                    printf("[AFE_PAIR] ARMED max_frames=%u input_bytes=%u output_bytes=%u\n",
+                           static_cast<unsigned>(afe_pair_trace::kFrameCapacity),
+                           static_cast<unsigned>(afe_pair_trace::kInputMaxBytes),
+                           static_cast<unsigned>(afe_pair_trace::kOutputMaxBytes));
+                    return 0;
+                }
+
+                if (strcmp(action, "status") == 0) {
+                    printf(
+                        "[AFE_PAIR] STATE %s input_frames=%u input_blocks=%u "
+                        "output_frames=%u output_blocks=%u\n",
+                        afe_pair_trace::StateName(afe_pair_trace::GetState()),
+                        static_cast<unsigned>(afe_pair_trace::input.frames.load()),
+                        static_cast<unsigned>(afe_pair_trace::input.blocks.load()),
+                        static_cast<unsigned>(afe_pair_trace::output.frames.load()),
+                        static_cast<unsigned>(afe_pair_trace::output.blocks.load()));
+                    return 0;
+                }
+
+                if (strcmp(action, "stop") == 0) {
+                    if (!afe_pair_trace::Stop()) {
+                        printf("[AFE_PAIR] FAIL no active capture\n");
+                        return 1;
+                    }
+                    printf("[AFE_PAIR] STOPPED input_frames=%u output_frames=%u\n",
+                           static_cast<unsigned>(afe_pair_trace::input.frames.load()),
+                           static_cast<unsigned>(afe_pair_trace::output.frames.load()));
+                    return 0;
+                }
+
+                if (strcmp(action, "dump") != 0 ||
+                    afe_pair_trace::GetState() != afe_pair_trace::State::kComplete) {
+                    printf("[AFE_PAIR] FAIL stop or fill capture before dump\n");
+                    return 1;
+                }
+                if (afe_pair_trace::input.frames.load() == 0 &&
+                    afe_pair_trace::output.frames.load() == 0) {
+                    printf("[AFE_PAIR] FAIL empty capture\n");
+                    return 1;
+                }
+
+                const uint32_t id = esp_random();
+                const uint64_t session = afe_pair_trace::generation.load();
+                PrintAfePairTraceStream(id, session, "input", "mic,reference", 2,
+                                        afe_pair_trace::input);
+                PrintAfePairTraceStream(id, session, "output", "afe-output", 1,
+                                        afe_pair_trace::output);
+#if CONFIG_UR_HOWL_SUPPRESS_EXP
+                if (afe_pair_trace::howl.frames.load() != 0)
+                    PrintAfePairTraceStream(id, session, "howl", "before,after", 2,
+                                            afe_pair_trace::howl);
+                else
+                    printf("[AFE_PAIR] HOWL_UNAVAILABLE\n");
+#endif
+                return 0;
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_aec));
+#endif
+
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        // sig_video_trace 仅在显式布防时记账，实时视频任务不打印逐帧数据。
+        const esp_console_cmd_t cmd_sig_video_trace = {
+            .command = "sig_video_trace",
+            .help = "video frame trace: sig_video_trace <record|status|stop|dump>",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                using watcher::video_trace::Counter;
+                using watcher::video_trace::FrameRecord;
+                using watcher::video_trace::Ledger;
+                using watcher::video_trace::TraceStatus;
+                auto& trace = Ledger::Instance();
+                if (argc != 2) {
+                    printf("usage: sig_video_trace <record|status|stop|dump>\n");
+                    return 1;
+                }
+                const auto print_status = [](const TraceStatus& status) {
+                    // Xtensa 上 uint32_t 是 unsigned long；统一转 unsigned 保证格式匹配。
+                    const auto as_u = [](uint32_t value) { return static_cast<unsigned>(value); };
+                    printf(
+                        "[VIDEO_TRACE] STATE armed=%u in_call=%u local_session=%016llx "
+                        "remote_session=%016llx records=%u\n",
+                        as_u(status.armed), as_u(status.in_call),
+                        static_cast<unsigned long long>(status.local_session_id),
+                        static_cast<unsigned long long>(status.remote_session_id),
+                        as_u(status.records));
+                    printf(
+                        "[VIDEO_TRACE] COUNTERS tag_skipped=%u gate_skip_packets=%u "
+                        "dma_skip_packets=%u interval_skip_packets=%u "
+                        "video_accepted_fragments=%u video_complete_frames=%u "
+                        "video_rejected_packets=%u decode_queue_overwrites=%u "
+                        "malformed_markers=%u unmarked_frames=%u "
+                        "remote_session_mismatches=%u decode_failures=%u decode_expired=%u "
+                        "ui_overwrites=%u ui_rejected=%u display_overwrites=%u "
+                        "record_overwrites=%u draw_remote_evaluated=%u draw_remote_selected=%u "
+                        "draw_remote_direct=%u draw_remote_fallback=%u\n",
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kTagSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoGateSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoDmaSkipped)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoIntervalSkipped)]),
+                        as_u(status
+                                 .counters[static_cast<uint8_t>(Counter::kVideoAcceptedFragments)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoCompletedFrames)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kVideoRejectedPackets)]),
+                        as_u(
+                            status.counters[static_cast<uint8_t>(Counter::kDecodeQueueOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kMalformedMarkers)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUnmarkedFrames)]),
+                        as_u(status.counters[static_cast<uint8_t>(
+                            Counter::kRemoteSessionMismatches)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDecodeFailures)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDecodeExpired)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUiOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kUiRejected)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDisplayOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kRecordOverwrites)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteEvaluated)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteSelected)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteDirect)]),
+                        as_u(status.counters[static_cast<uint8_t>(Counter::kDrawRemoteFallback)]));
+                };
+                const char* action = argv[1];
+                if (strcmp(action, "record") == 0) {
+                    const uint64_t session =
+                        (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+                    if (!trace.Arm(session)) {
+                        printf("[VIDEO_TRACE] FAIL already armed or PSRAM allocation failed\n");
+                        return 1;
+                    }
+                    printf(
+                        "[VIDEO_TRACE] ARMED rows=%u jpeg_limit=%u tag_bytes=%u "
+                        "arm_both_diagnostic_watchers=1\n",
+                        static_cast<unsigned>(watcher::video_trace::kRecordCapacity),
+                        static_cast<unsigned>(watcher::video_trace::kMaxJpegBytes),
+                        static_cast<unsigned>(watcher::video_trace::kTagBytes));
+                    return 0;
+                }
+                if (strcmp(action, "status") == 0) {
+                    print_status(trace.GetStatus());
+                    return 0;
+                }
+                if (strcmp(action, "stop") == 0) {
+                    if (!trace.Stop()) {
+                        printf("[VIDEO_TRACE] FAIL no active capture\n");
+                        return 1;
+                    }
+                    print_status(trace.GetStatus());
+                    return 0;
+                }
+                const auto status = trace.GetStatus();
+                if (strcmp(action, "dump") != 0 || status.armed) {
+                    printf("[VIDEO_TRACE] FAIL stop capture before dump\n");
+                    return 1;
+                }
+                printf(
+                    "[VIDEO_TRACE] BEGIN clock=local_esp_timer_us "
+                    "cross_device_subtraction=invalid lcd_dma_is_not_glass_visibility=1\n");
+                print_status(status);
+                printf(
+                    "[VIDEO_TRACE] LEGEND send=1ok,2seal_failed,3fragment_failed,4stopped "
+                    "decode=1expired,2failed,3ok ui=1rejected,2covered,3lvgl_source,4not_shown\n");
+                for (uint32_t index = 0; index < status.records; ++index) {
+                    FrameRecord row;
+                    if (!trace.CopyRecord(index, row))
+                        continue;
+                    // Xtensa 的 uint32_t 是 unsigned long，导出前统一收窄为 unsigned。
+                    const auto as_u = [](uint32_t value) { return static_cast<unsigned>(value); };
+                    printf(
+                        "[VIDEO_TRACE] FRAME dir=%s session=%016llx camera_frame=%u "
+                        "tagged=%u bytes=%u fragments=%u sent=%u send_result=%u "
+                        "camera_take_us=%llu send_start_us=%llu send_end_us=%llu "
+                        "receive_complete_us=%llu queue_us=%llu queue_overwrite_us=%llu "
+                        "decode_start_us=%llu decode_end_us=%llu decode_result=%u "
+                        "ui_callback_us=%llu ui_pending_us=%llu ui_commit_us=%llu ui_result=%u "
+                        "lcd_render_us=%llu refresh_ready_us=%llu flush_callback_us=%llu "
+                        "flush_wait_us=%llu draw_direct_us=%llu lcd_flush_start_us=%llu lcd_dma_complete_us=%llu "
+                        "events=%04x\n",
+                        row.direction == 0 ? "tx" : "rx",
+                        static_cast<unsigned long long>(row.session_id), as_u(row.frame_id),
+                        as_u(row.tagged), as_u(row.image_bytes), as_u(row.fragments),
+                        as_u(row.fragments_sent), as_u(row.send_result),
+                        static_cast<unsigned long long>(row.camera_take_us),
+                        static_cast<unsigned long long>(row.send_started_us),
+                        static_cast<unsigned long long>(row.send_finished_us),
+                        static_cast<unsigned long long>(row.receive_complete_us),
+                        static_cast<unsigned long long>(row.queue_submit_us),
+                        static_cast<unsigned long long>(row.queue_overwritten_us),
+                        static_cast<unsigned long long>(row.decode_started_us),
+                        static_cast<unsigned long long>(row.decode_finished_us),
+                        as_u(row.decode_result),
+                        static_cast<unsigned long long>(row.ui_callback_us),
+                        static_cast<unsigned long long>(row.ui_pending_us),
+                        static_cast<unsigned long long>(row.ui_committed_us), as_u(row.ui_result),
+                        static_cast<unsigned long long>(row.lcd_render_started_us),
+                        static_cast<unsigned long long>(row.refresh_ready_us),
+                        static_cast<unsigned long long>(row.flush_callback_total_us),
+                        static_cast<unsigned long long>(row.flush_wait_total_us),
+                        static_cast<unsigned long long>(row.draw_direct_total_us),
+                        static_cast<unsigned long long>(row.lcd_flush_started_us),
+                        static_cast<unsigned long long>(row.lcd_dma_complete_us), as_u(row.events));
+                    if ((index + 1) % 16 == 0)
+                        vTaskDelay(1);
+                }
+                printf("[VIDEO_TRACE] END\n");
+                return 0;
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_video_trace));
+#endif
 
         /* sig_mirror 与菜单共用显示任务中的状态机，避免调试入口与用户页面状态分离。 */
         const esp_console_cmd_t cmd_sig_mirror = {
@@ -2093,10 +2472,28 @@ private:
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_ask));
 #endif
 
+#if CONFIG_UR_HOWL_BENCH_EXP
+        // 独立数字基准不接入通话、麦克风或扬声器，供诊断固件受控比对。
+        const esp_console_cmd_t cmd_sig_howl_bench = {
+            .command = "sig_howl_bench",
+            .help = "howl benchmark: begin <papr> <phpr> <pnpr> | data <base64> | end",
+            .hint = nullptr,
+            .func = nullptr,
+            .argtable = nullptr,
+            .func_w_context = [](void*, int argc, char** argv) -> int {
+                static WatcherHowlBench bench;
+                return bench.Command(argc, argv);
+            },
+            .context = this,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_sig_howl_bench));
+#endif
+
         /* sig_pcm：串口流式注入 16k/单声道调试 PCM，用于无人在场的语音轮次验收：
          * sig_chat 建会话 + sig_listen 开麦后，begin → 多行 base64（≤200字符/行）→ end
          * 按 AFE 10ms 块节奏注入。语料经串口传输不进固件分区（app 分区已无余量）。 */
-#if CONFIG_UR_AI_SIGNALING_WEBRTC
+#if CONFIG_UR_AI_SIGNALING_WEBRTC && !CONFIG_UR_AFE_PAIR_TRACE
+        /* AFE实体采样诊断构建隐藏sig_pcm，避免注入帧混入物理硬件双通道记录。 */
         /* AudioService 的 InjectMicInput/SignalingCaptureEnabled 只在 WebRTC 形态编译；
          * UDP 信令形态没有该调试注入通道，命令必须同门禁，否则 signaling flavor 编译失败。 */
         const esp_console_cmd_t cmd_sig_pcm = {
@@ -2430,9 +2827,17 @@ private:
         ESP_ERROR_CHECK(esp_console_cmd_register(&ur_hw_test_cmd));
 #endif
 
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 串口换网独占 UART 接收：REPL 创建时即安装 UART 驱动并回显输入，换网帧会被
+        // 驱动消费而无法读取，因此正式包不创建 REPL；日志输出不受影响。
+        ESP_LOGW(TAG, "console REPL disabled: serial network change owns UART input");
+        (void)repl;
+        (void)repl_config;
+#else
         esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_console_new_repl_uart(&hw_config, &repl_config, &repl));
         ESP_ERROR_CHECK(esp_console_start_repl(repl));
+#endif
     }
 
     void InitializeCamera() {
@@ -2496,6 +2901,18 @@ public:
         GetBacklight()->RestoreBrightness();  // 对于不带摄像头的版本，InitializeCamera需要3s, 所以先恢复背光亮度
         InitializeCamera();
         ESP_LOGI("HeapProbe", "post-camera internal=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+        // 视频接收渲染器必须在启动早期预创建：能力上报以它的存在声明 videoReceive，
+        // 懒创建在设备运行一段时间后可能因 PSRAM 碎片化失败，导致视频拨号被服务端
+        // 持续拒绝直到重启（现场"拨号直接断"的成因之一）。
+        if (ur::device::GetCallVideoRenderer() == nullptr) {
+            ESP_LOGE(TAG, "call video renderer prewarm failed; video calls unavailable");
+        }
+#endif
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+        // 正式固件没有串口 REPL，由串口换网独占输入；失败只关闭换网入口，不影响其他功能。
+        (void)ur_serial_provision_start();
+#endif
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -2587,6 +3004,14 @@ public:
                 return;
             }
             const bool trial = mode == UR_NETWORK_TRIAL;
+#if CONFIG_UR_SERIAL_WIFI_CONFIG
+            // 串口换网优先：接线场景不需要手机，独占 worker 会在超时或失败时自行回滚重启。
+            if (!trial && ur_serial_network_start()) {
+                display_->SetStatus("等待串口写入 Wi-Fi");
+                display_->ShowNotification("等待串口写入 Wi-Fi", 180000);
+                return;
+            }
+#endif
             display_->SetStatus(trial ? "正在恢复连接" : "等待手机连接");
             display_->ShowNotification(trial ? "请保持设备通电" : "小程序 → 设备设置 → Wi-Fi 管理", 180000);
             const bool started = ur_ble_network_start(trial, [](bool connected, void* context) {

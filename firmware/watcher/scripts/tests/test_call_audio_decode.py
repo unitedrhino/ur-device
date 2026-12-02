@@ -409,6 +409,58 @@ int main(){
             result = subprocess.run([str(binary)], capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace')[-2000:])
 
+    def test_downlink_diagnostics_count_only_real_queue_events(self):
+        """回放真实音频回调，核对覆盖与分配失败并保持有界队列。"""
+        source = (ROOT / 'main/signaling/ur_signaling_call.cc').read_text()
+        on_audio = method(source, 'static void OnAudioTrack(')
+        harness = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <deque>
+#include <vector>
+constexpr size_t kDownlinkLimit=100;
+static bool fail_allocation=false;
+struct PsramBuffer : std::vector<uint8_t> {
+ bool Assign(const uint8_t* data,size_t size){if(fail_allocation)return false;assign(data,data+size);return true;}
+};
+struct PeerMedia {
+ bool udp_mode_=true;std::deque<PsramBuffer> downlink_;
+#if CONFIG_UR_CALL_AUDIO_TRACE
+ unsigned downlink_received_=0,downlink_overwrites_=0,downlink_allocation_failures_=0,downlink_high_water_=0;
+#endif
+ ACTUAL
+};
+int main(){
+ PeerMedia p;uint8_t value=1;
+ PeerMedia::OnAudioTrack(nullptr,1,&p);PeerMedia::OnAudioTrack(&value,0,&p);
+ for(value=1;value<=6;++value)PeerMedia::OnAudioTrack(&value,1,&p);
+ fail_allocation=true;PeerMedia::OnAudioTrack(&value,1,&p);fail_allocation=false;
+ assert(p.downlink_.size()==4 && p.downlink_.front().front()==3 && p.downlink_.back().front()==6);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+ assert(p.downlink_received_==7 && p.downlink_overwrites_==2 && p.downlink_allocation_failures_==1 && p.downlink_high_water_==4);
+#endif
+ PeerMedia rtc;rtc.udp_mode_=false;
+ for(value=1;value<=6;++value)PeerMedia::OnAudioTrack(&value,1,&rtc);
+ assert(rtc.downlink_.size()==6);
+#if CONFIG_UR_CALL_AUDIO_TRACE
+ assert(rtc.downlink_received_==6 && rtc.downlink_overwrites_==0 && rtc.downlink_high_water_==6);
+#endif
+}
+'''.replace('ACTUAL', on_audio)
+        output = ROOT.parents[1] / '.temp'
+        output.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output) as folder:
+            for trace in (0, 1):
+                binary = Path(folder) / f'downlink-trace-{trace}'
+                result = subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                                         f'-DCONFIG_UR_CALL_AUDIO_TRACE={trace}', '-x', 'c++', '-',
+                                         '-o', str(binary)], input=harness, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

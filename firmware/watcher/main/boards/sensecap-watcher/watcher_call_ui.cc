@@ -34,6 +34,10 @@ namespace {
 
 /* 圆屏 412x412 通话页布局常量：控件中心坐标均相对屏幕中心系。 */
 constexpr int kScreenSize = 412;
+// 直写区域：240×240 原尺寸居中偏上，控制钮下移后不与画面重叠。
+constexpr int kDirectVideoSize = 240;
+constexpr int kDirectVideoX = (kScreenSize - kDirectVideoSize) / 2;
+constexpr int kDirectVideoY = 40;
 /* 来电页：标题在中心上方，接听/拒接钮靠近中心，文字在钮下方。
  * 这些值均为相对屏幕中心的偏移；原正值叠加中心后落到底部屏幕外，
  * 导致真机来电页看不到接听/拒接按钮（412 圆屏实测）。 */
@@ -43,7 +47,7 @@ constexpr int kRingButtonSize = 96;
 constexpr int kRingButtonSpan = 86;  // 接听/拒接钮距屏幕中心的水平偏移。
 constexpr int kRingHintY = 78;
 /* 通话页：控制钮在中心下方，状态文字在中心上方。 */
-constexpr int kControlY = 118;
+constexpr int kControlY = 144;  // 直写画面下移到40..280后，控制钮保持在画面下方。
 constexpr int kHangupButtonSize = 76;
 constexpr int kTrackButtonSize = 64;
 constexpr int kTrackButtonSpan = 96;  // 麦克风/摄像头钮外移，避免与中央挂断钮重叠。
@@ -236,6 +240,12 @@ void WatcherCallUi::HandleState(UrSignalingCall::UiState state) {
                            state == UrSignalingCall::UiState::Active;
         if (!frame_accepting_) {
             ++frame_generation_;
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            if (pending_frame_trace_tag_.valid)
+                video_trace::Ledger::Instance().RecordUiFinish(pending_frame_trace_tag_, 4,
+                                                               esp_timer_get_time());
+            pending_frame_trace_tag_ = {};
+#endif
             pending_frame_.reset();
         }
     }
@@ -262,12 +272,23 @@ void WatcherCallUi::HandleTrackState(bool mic_paused, bool camera_paused) {
 }
 
 void WatcherCallUi::HandleRemoteFrame(const std::uint8_t* rgb565, int width, int height) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    auto& trace_ledger = video_trace::Ledger::Instance();
+    const auto trace_tag = video_trace::Ledger::CurrentUiFrame();
+    if (trace_tag.valid)
+        trace_ledger.RecordUiCallback(trace_tag, esp_timer_get_time());
+#endif
     // 空帧是信令线程的过期/停显通知；在主任务清除图像，保留通话按钮和音频。
     if (rgb565 == nullptr) {
         std::uint64_t clear_generation;
         {
             std::lock_guard<std::mutex> lock(frame_mutex_);
             clear_generation = ++frame_generation_;  // 作废尚在拷贝的旧帧。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            if (pending_frame_trace_tag_.valid)
+                trace_ledger.RecordUiFinish(pending_frame_trace_tag_, 4, esp_timer_get_time());
+            pending_frame_trace_tag_ = {};
+#endif
             pending_frame_.reset();
         }
         Application::GetInstance().Schedule([this, clear_generation] {
@@ -284,6 +305,11 @@ void WatcherCallUi::HandleRemoteFrame(const std::uint8_t* rgb565, int width, int
             }
             lv_image_set_src(remote_image_, nullptr);
             lv_obj_add_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
+            direct_video_active_ = false;
+            direct_video_failed_ = false;
+            // 直写帧不经过LVGL缓冲，清屏必须让通话页重绘背景覆盖最后一帧。
+            if (screen_ != nullptr)
+                lv_obj_invalidate(screen_);
             std::lock_guard<std::mutex> frame_lock(frame_mutex_);
             current_frame_.reset();
             spare_frame_.reset();
@@ -294,19 +320,36 @@ void WatcherCallUi::HandleRemoteFrame(const std::uint8_t* rgb565, int width, int
     const auto state = static_cast<UrSignalingCall::UiState>(ui_state_.load());
     if (rgb565 == nullptr || width <= 0 || height <= 0 || width > 1920 || height > 1920 ||
         (state != UrSignalingCall::UiState::Active &&
-         state != UrSignalingCall::UiState::Connecting))
+         state != UrSignalingCall::UiState::Connecting)) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (trace_tag.valid)
+            trace_ledger.RecordUiFinish(trace_tag, 1, esp_timer_get_time());
+#endif
         return;
+    }
     // 主任务尚未取走待显示帧时，直接复用该槽覆盖为最新帧，避免显示任务稍慢时
     // 继续等待过期画面；槽位仍有界，且不改变“只显示最新帧”的语义。
     std::uint64_t generation;  // 本次拷贝所属的通话帧代次，用于阻断停流后的迟到帧。
     std::unique_ptr<LvglAllocatedImage> frame;  // 当前回调复用的待显示或备用缓冲。
-    bool replacing_pending = false;  // 标记本次是否覆盖了尚未上屏的旧待显示帧。
+    bool replacing_pending = false;             // 标记是否覆盖尚未上屏的旧帧。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    video_trace::FrameTag replaced_trace_tag;
+#endif
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (!frame_accepting_)
+        if (!frame_accepting_) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            if (trace_tag.valid)
+                trace_ledger.RecordUiFinish(trace_tag, 1, esp_timer_get_time());
+#endif
             return;
+        }
         generation = frame_generation_;
         if (pending_frame_ != nullptr) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            replaced_trace_tag = pending_frame_trace_tag_;
+            pending_frame_trace_tag_ = {};
+#endif
             frame = std::move(pending_frame_);
             replacing_pending = true;
             ++dropped_frames_;  // 统计被最新帧覆盖的待显示帧，不记录逐帧日志。
@@ -325,31 +368,72 @@ void WatcherCallUi::HandleRemoteFrame(const std::uint8_t* rgb565, int width, int
     if (!frame->CopyFrom(rgb565, image_size, width, height, width * 2, LV_COLOR_FORMAT_RGB565)) {
         ESP_LOGW(TAG, "drop frame: no reusable spiram (%u bytes)",
                  static_cast<unsigned>(image_size));
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (replacing_pending && pending_frame_ == nullptr)
-            pending_frame_ = std::move(frame);
-        else if (spare_frame_ == nullptr)
-            spare_frame_ = std::move(frame);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        bool restored_pending = false;
+#endif
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            if (replacing_pending && pending_frame_ == nullptr) {
+                pending_frame_ = std::move(frame);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+                pending_frame_trace_tag_ = replaced_trace_tag;
+#endif
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+                restored_pending = true;
+#endif
+            } else if (spare_frame_ == nullptr) {
+                spare_frame_ = std::move(frame);
+            }
+        }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (replacing_pending && !restored_pending && replaced_trace_tag.valid)
+            trace_ledger.RecordUiFinish(replaced_trace_tag, 2, esp_timer_get_time());
+        if (trace_tag.valid)
+            trace_ledger.RecordUiFinish(trace_tag, 1, esp_timer_get_time());
+#endif
         return;
     }
     // 远端通话帧固定为不透明 RGB565；标记后由 Watcher 直接绘制单元逐行复制，
     // 避免 LVGL 通用图像混合器在每个像素上重复判断透明度和变换状态。
     frame->SetFlags(LV_IMAGE_FLAGS_USER2);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    bool inserted_pending = false;
+#endif
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         if (!frame_accepting_ || generation != frame_generation_) {
             if (spare_frame_ == nullptr)
                 spare_frame_ = std::move(frame);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            if (replacing_pending && replaced_trace_tag.valid)
+                trace_ledger.RecordUiFinish(replaced_trace_tag, 2, esp_timer_get_time());
+            if (trace_tag.valid)
+                trace_ledger.RecordUiFinish(trace_tag, 4, esp_timer_get_time());
+#endif
             return;  // 停流或挂断期间完成的拷贝不能重新进入显示槽。
         }
         pending_frame_generation_ = generation;
         if (pending_frame_ == nullptr) {
             pending_frame_ = std::move(frame);  // 只交换槽位，后续帧复用备用缓冲。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            pending_frame_trace_tag_ = trace_tag;
+            inserted_pending = true;
+#endif
         } else if (spare_frame_ == nullptr) {
             // 拷贝期间已有更新帧进入待显示槽，保留更新帧并回收当前较旧槽位。
             spare_frame_ = std::move(frame);
         }
     }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    if (replacing_pending && replaced_trace_tag.valid)
+        trace_ledger.RecordUiFinish(replaced_trace_tag, 2, esp_timer_get_time());
+    if (trace_tag.valid) {
+        if (inserted_pending)
+            trace_ledger.RecordUiPending(trace_tag, esp_timer_get_time());
+        else
+            trace_ledger.RecordUiFinish(trace_tag, 2, esp_timer_get_time());
+    }
+#endif
     if (!frame_scheduled_.exchange(true)) {
         Application::GetInstance().Schedule([this]() {
             if (display_ == nullptr) {
@@ -402,6 +486,7 @@ void WatcherCallUi::ApplyState(UrSignalingCall::UiState state) {
     ui_state_.store(static_cast<int>(state));
     switch (state) {
         case UrSignalingCall::UiState::Ringing:
+            direct_video_active_ = false;
             lv_obj_remove_flag(ring_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(control_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
@@ -421,12 +506,14 @@ void WatcherCallUi::ApplyState(UrSignalingCall::UiState state) {
             } else {
                 lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
             }
-            if (has_frame)
+            // 直写激活后LVGL图像控件保持隐藏，避免状态变化用旧帧/黑底覆盖直写画面。
+            if (has_frame && !direct_video_active_)
                 lv_obj_remove_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
             break;
         }
         case UrSignalingCall::UiState::Ended:
             // 结束页明确显示已结束，视频与控制钮全部隐藏。
+            direct_video_active_ = false;
             lv_obj_add_flag(ring_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(control_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
@@ -465,10 +552,17 @@ void WatcherCallUi::ApplyTrackState(bool mic_paused, bool camera_paused) {
 void WatcherCallUi::DrainFrame() {
     std::unique_ptr<LvglAllocatedImage> taken;
     std::uint64_t generation;
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    video_trace::FrameTag trace_tag;
+#endif
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         taken = std::move(pending_frame_);
         generation = pending_frame_generation_;
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        trace_tag = pending_frame_trace_tag_;
+        pending_frame_trace_tag_ = {};
+#endif
     }
     frame_scheduled_.store(false);
     {
@@ -490,6 +584,10 @@ void WatcherCallUi::DrainFrame() {
         }
     }
     if (taken == nullptr || !shown_) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (trace_tag.valid)
+            video_trace::Ledger::Instance().RecordUiFinish(trace_tag, 4, esp_timer_get_time());
+#endif
         if (taken != nullptr) {
             std::lock_guard<std::mutex> lock(frame_mutex_);
             if (spare_frame_ == nullptr)
@@ -500,16 +598,28 @@ void WatcherCallUi::DrainFrame() {
     const auto state = static_cast<UrSignalingCall::UiState>(ui_state_.load());
     if (state != UrSignalingCall::UiState::Active &&
         state != UrSignalingCall::UiState::Connecting) {
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (spare_frame_ == nullptr)
-            spare_frame_ = std::move(taken);
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            if (spare_frame_ == nullptr)
+                spare_frame_ = std::move(taken);
+        }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (trace_tag.valid)
+            video_trace::Ledger::Instance().RecordUiFinish(trace_tag, 4, esp_timer_get_time());
+#endif
         return;
     }
     const auto* dsc = taken->image_dsc();
     if (remote_image_ == nullptr || dsc == nullptr) {
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (spare_frame_ == nullptr)
-            spare_frame_ = std::move(taken);
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            if (spare_frame_ == nullptr)
+                spare_frame_ = std::move(taken);
+        }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        if (trace_tag.valid)
+            video_trace::Ledger::Instance().RecordUiFinish(trace_tag, 1, esp_timer_get_time());
+#endif
         return;
     }
     if (dsc->header.w != frame_width_ || dsc->header.h != frame_height_) {
@@ -520,21 +630,55 @@ void WatcherCallUi::DrainFrame() {
         frame_height_ = dsc->header.h;
         lv_image_set_scale(remote_image_, 256);
         lv_obj_set_size(remote_image_, frame_width_, frame_height_);
-        lv_obj_center(remote_image_);
+        // 与直写区域一致；直写成功时该控件隐藏，回退LVGL时仍在同一位置。
+        lv_obj_set_pos(remote_image_, kDirectVideoX, kDirectVideoY);
     }
+    bool direct_video = false;  // 本帧是否已直写面板；直写时保持LVGL图像控件隐藏。
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    uint64_t ui_committed_us = 0;
+#endif
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         if (!frame_accepting_ || generation != frame_generation_) {
             if (spare_frame_ == nullptr)
                 spare_frame_ = std::move(taken);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+            if (trace_tag.valid)
+                video_trace::Ledger::Instance().RecordUiFinish(trace_tag, 4, esp_timer_get_time());
+#endif
             return;  // 领取后若已停流，不能在清屏或新会话中显示旧帧。
         }
-        lv_image_set_src(remote_image_, dsc);
+        // 240×240 原尺寸帧优先直写面板，绕过LVGL每帧多批渲染；失败回退原路径。
+        direct_video = !direct_video_failed_ && dsc->header.w == kDirectVideoSize &&
+                       dsc->header.h == kDirectVideoSize && display_ != nullptr &&
+                       display_->SubmitDirectVideoFrame(dsc->data, dsc->header.w, dsc->header.h,
+                                                        kDirectVideoX, kDirectVideoY);
+        if (direct_video) {
+            direct_video_active_ = true;  // 首次成功后保持图像控件隐藏。
+        } else if (!direct_video_failed_ && dsc->header.w == kDirectVideoSize &&
+                   dsc->header.h == kDirectVideoSize && display_ != nullptr) {
+            direct_video_failed_ = true;  // 本通话固定回退LVGL，避免每帧阻塞在面板等待。
+            direct_video_active_ = false;
+            ESP_LOGW(TAG, "direct video failed, fallback to LVGL for this call");
+        }
+        if (direct_video) {
+            lv_obj_add_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_image_set_src(remote_image_, dsc);
+        }
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+        ui_committed_us = static_cast<uint64_t>(esp_timer_get_time());
+#endif
         spare_frame_ = std::move(current_frame_);
         current_frame_ = std::move(taken);  // 旧帧已摘除，回收到备用槽复用。
         displayed_frame_generation_ = generation;
     }
-    lv_obj_remove_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_UR_VIDEO_FRAME_TRACE
+    if (trace_tag.valid)
+        video_trace::Ledger::Instance().SetDisplayFrame(trace_tag, ui_committed_us);
+#endif
+    if (!direct_video)
+        lv_obj_remove_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
     static uint32_t shown = 0;
     if ((++shown % 10) == 1) {
@@ -657,6 +801,39 @@ void WatcherCallUi::ShowLocked() {
     if (set_active_)
         set_active_(true);
     lv_screen_load_anim(screen_, LV_SCR_LOAD_ANIM_FADE_IN, 120, 0, false);
+    if (direct_repaint_timer_ == nullptr) {
+        // 直写帧不经过LVGL缓冲，整屏重绘或短暂停流会留下黑底；周期补刷当前帧兜底。
+        direct_repaint_timer_ = lv_timer_create(OnDirectRepaintTimer, 250, this);
+    }
+}
+
+// RepaintDirectFrameLocked 用当前帧重刷直写区域；调用方已持显示锁。
+void WatcherCallUi::RepaintDirectFrameLocked() {
+    if (!direct_video_active_ || direct_video_failed_ || display_ == nullptr)
+        return;
+    // 只在本通话接通/连接中补刷；结束页和来电页由LVGL独占，避免视频盖住提示文字。
+    const auto state = static_cast<UrSignalingCall::UiState>(ui_state_.load());
+    if (state != UrSignalingCall::UiState::Active &&
+        state != UrSignalingCall::UiState::Connecting)
+        return;
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (current_frame_ == nullptr)
+        return;
+    const auto* dsc = current_frame_->image_dsc();
+    if (dsc == nullptr || dsc->header.w != kDirectVideoSize || dsc->header.h != kDirectVideoSize)
+        return;
+    display_->SubmitDirectVideoFrame(dsc->data, dsc->header.w, dsc->header.h, kDirectVideoX,
+                                     kDirectVideoY);
+}
+
+// OnDirectRepaintTimer 周期补刷直写画面；LVGL定时器已持有显示锁。
+void WatcherCallUi::OnDirectRepaintTimer(lv_timer_t* timer) {
+    auto* self = static_cast<WatcherCallUi*>(lv_timer_get_user_data(timer));
+    if (self == nullptr || !self->shown_)
+        return;
+    // 无视频帧的语音通话或对端停流时也要续命息屏，避免屏幕按空闲超时突然熄灭。
+    self->TouchKeepAwake();
+    self->RepaintDirectFrameLocked();
 }
 
 void WatcherCallUi::HideLocked() {
@@ -664,10 +841,16 @@ void WatcherCallUi::HideLocked() {
         lv_timer_delete(ended_timer_);
         ended_timer_ = nullptr;
     }
+    if (direct_repaint_timer_ != nullptr) {
+        lv_timer_delete(direct_repaint_timer_);
+        direct_repaint_timer_ = nullptr;
+    }
     ui_state_.store(static_cast<int>(UrSignalingCall::UiState::Hidden));
     if (!shown_)
         return;
     shown_ = false;
+    direct_video_active_ = false;
+    direct_video_failed_ = false;
     if (remote_image_ != nullptr) {
         // 先摘除图像源再释放帧缓冲，期间持有显示锁不会发生绘制。
         lv_image_set_src(remote_image_, nullptr);

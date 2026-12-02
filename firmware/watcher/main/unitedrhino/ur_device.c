@@ -1417,7 +1417,7 @@ static bool ur_mqtt_yield_is_transient(int result)
            result == UNITEDRHINO_ERR_MQTT_PACKET_READ;
 }
 
-/* ur_device_task 持续维护连接；只有连续三次明确鉴权失败才清 DeviceSecret。 */
+/* ur_device_task 持续维护连接；Watcher 保留已存密钥，其他板型沿用鉴权失败后的清理策略。 */
 static void ur_device_task(void *argument)
 {
     (void)argument;
@@ -1485,12 +1485,18 @@ static void ur_device_task(void *argument)
                 continue;
             }
             if (auth_failures >= UR_AUTH_FAILURE_LIMIT) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                // broker 拒绝可能源自平台故障，不能据此销毁已绑定设备的唯一密钥。
+                ESP_LOGW(UR_TAG, "MQTT authorization failed repeatedly; preserving device secret");
+                auth_failures = 0;
+#else
                 if (ur_bridge_clear_device_secret()) {
                     ESP_LOGI(UR_TAG, "invalid DeviceSecret cleared; WiFi preserved");
                 }
                 auth_failures = 0;
                 retry_index = 0;
                 continue;
+#endif
             }
             uint32_t delay = ur_next_retry_delay(&retry_index);
             vTaskDelay(pdMS_TO_TICKS(delay));
@@ -1662,10 +1668,17 @@ static void ur_device_task(void *argument)
             continue;
         }
         if (auth_failures >= UR_AUTH_FAILURE_LIMIT) {
+#if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+            // 同一 MQTT 错误也可能来自服务端暂时不可用，保留密钥并使用退避。
+            ESP_LOGW(UR_TAG, "MQTT authorization failed repeatedly; preserving device secret");
+            auth_failures = 0;
+            reconnect_requested = false;
+#else
             ur_bridge_clear_device_secret();
             auth_failures = 0;
             retry_index = 0;
             continue;
+#endif
         }
         if (reconnect_requested) {
             continue;

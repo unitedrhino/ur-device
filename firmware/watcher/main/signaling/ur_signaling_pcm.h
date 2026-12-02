@@ -41,6 +41,14 @@ public:
     void end_playback(std::uint64_t epoch) override;
     /* 跨会话复用复位播放代次；媒体close时调用，避免Session重建后epoch回绕被拒。 */
     void reset_playback_epochs();
+    // playback_latency_last_us 返回最近一帧从写入到驱动写出确认的本机时延，不含声学传播。
+    std::int64_t playback_latency_last_us() const { return playback_latency_last_us_; }
+    // playback_latency_avg_us 返回本次通话累计的写入到写出确认平均时延。
+    std::int64_t playback_latency_avg_us() const {
+        return playback_latency_count_ ? playback_latency_sum_us_ / playback_latency_count_ : 0;
+    }
+    // playback_latency_max_us 返回本次通话的最大写入到写出确认时延。
+    std::int64_t playback_latency_max_us() const { return playback_latency_max_us_; }
     bool playback_empty(std::uint64_t epoch) const override;
 
     /* configure 供构造后统一初始化编解码格式；失败返回 false。 */
@@ -77,6 +85,12 @@ private:
         std::uint32_t ticket;
     };
     std::deque<OutTicket> tickets_out_;
+    /* write_times_ 按接纳顺序保存帧时间，played 时与票据同步出队；仅事件线程访问。 */
+    std::deque<std::int64_t> write_times_;
+    std::int64_t playback_latency_sum_us_ = 0;   // 累计写入到写出确认时延。
+    std::int64_t playback_latency_max_us_ = 0;   // 本次通话最大写入到写出确认时延。
+    std::int64_t playback_latency_last_us_ = 0;  // 最近一帧写入到写出确认时延。
+    std::uint32_t playback_latency_count_ = 0;   // 已确认帧数，用于平均值。
 };
 
 }  // namespace ur::device

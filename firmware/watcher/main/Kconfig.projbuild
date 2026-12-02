@@ -1166,6 +1166,16 @@ config UR_BLE_PROVISION_TIMEOUT_MS
     default 180000
     range 30000 600000
 
+config UR_SERIAL_WIFI_CONFIG
+    bool "启用串口换网（无回显二进制帧）"
+    depends on !UR_AI_E2E_TEST
+    default y if BOARD_TYPE_ESP_SPARKBOT
+    help
+        正式固件通过串口接收二进制换网帧：begin 进入独占换网启动，candidate 提供候选
+        Wi-Fi，候选取得 IP 并核对后才写入正式列表；超时或失败恢复原网络，不改变设备
+        身份与绑定。串口输入由本功能独占且不回显，测试包的串口 REPL 使用同一串口，
+        两者不能同时启用。坦克走芯片原生 USB Serial/JTAG，Watcher 走 UART0。
+
 config UR_PLATFORM_OTA
     bool "启用联犀全量 OTA"
     default y if BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
@@ -1279,6 +1289,119 @@ config UR_UDP_TX_TRACE
         原函数只调用一次并原样返回；不替换驱动，不将交接成功视为空口发送成功。
         状态不等同于空口ACK或云端收到，未知布局及观察丢失不能作为完整证据。
         正式固件及普通语音验收默认关闭，不改变发送、重传或通过标准。
+
+config UR_CALL_AUDIO_TRACE
+    bool "通话音频分段耗时按信息级输出"
+    depends on UR_HUMAN_CALL_UDP_AV
+    default n
+    help
+        诊断用：Watcher UDP 通话默认把 call audio span 分段统计降为调试级不输出，
+        开启后按信息级每五秒输出一次收包、编解码与播放耗时，不改变任何通话行为。
+
+config UR_CAMERA_SINGLE_SAMPLE_EXP
+    bool "Watcher 通话相机单帧按需采样实验"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_VIDEO_FRAME_TRACE
+    default n
+    help
+        仅用于诊断：JPEG流每次请求一张图，在消费者取走帧后请求下一张；
+        一秒未收到新帧时重试。此实验改变采样节拍，必须在真机验证画面和退出。
+
+config UR_VIDEO_GATE_90
+    bool "Watcher 通话视频90毫秒接收节拍"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_HUMAN_CALL_UDP_AV
+    default y
+    help
+        视频接收限帧间隔取90毫秒（约11帧/秒上限），配合远端画面直写面板使用；
+        关闭后恢复166毫秒（约6帧/秒）的保守节拍，保留DMA内存保护。
+
+config UR_CAMERA_READ_CAP_EXP
+    bool "Watcher 通话相机分批读取实验"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_VIDEO_FRAME_TRACE
+    default n
+    help
+        仅用于双端诊断对照：视频 JPEG 直传期间将一次相机读取限制为两个 DMA 对齐分块，
+        保留原始字节顺序，不丢弃或改写控制消息。实际延迟和吞吐仍需真机验证。
+
+config UR_VIDEO_FRAME_TRACE
+    bool "通话视频逐帧端到端诊断记录"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_AI_SIGNALING && \
+        UR_AI_SIGNALING_WEBRTC && UR_AI_SIGNALING_WEBRTC_VIDEO && \
+        UR_HUMAN_CALL_UDP_AV && !UR_SERIAL_WIFI_CONFIG && !UR_AI_E2E_TEST
+    default n
+    help
+        仅限两台均编入该诊断功能的Watcher，并在两端分别用sig_video_trace record显式布防。
+        每张JPEG在SOI后加入36字节APP15标记，包含随机本机通话号、相机已发布帧号、取帧单调时间及校验，
+        仍遵守48KiB单帧上限；接收端完成UDP整帧重组后剥离标记再交解码器。最多保留512条帧记录于PSRAM，
+        通话后先停止采集，再用sig_video_trace dump导出；实时不逐帧打印，不保存凭据或音视频内容。
+        记录的时钟各属所在设备，不能跨设备直接相减；LCD DMA完成不是玻璃可见或人眼可见证明。
+        正式包默认不编入该功能，诊断记录不改变UDP AV包头、分片或加密协议。
+
+config UR_AFE_PAIR_TRACE
+    bool "导出 AFE 输入与处理输出诊断"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_AI_SIGNALING && \
+        UR_AI_SIGNALING_WEBRTC && UR_AI_SIGNALING_WEBRTC_VIDEO && \
+        UR_HUMAN_CALL_UDP_AV && !UR_SERIAL_WIFI_CONFIG && !UR_AI_E2E_TEST
+    default n
+    help
+        仅用于 Watcher 双机 UDP 音视频通话诊断。串口显式布防后，最多分别保存6秒的
+        实际AFE麦克风/ES7243E硬件参考输入及AFE处理输出，不采集软件注入数据；两路按
+        同一设备单调时钟记录每块复制起止时间与帧数。时钟相同不代表样本点对齐，AFE
+        处理延迟仍存在。通话后分块导出并校验PCM和时序完整性；默认关闭且与串口换网互斥。
+
+config UR_HOWL_PAPR10_EXP
+    bool "诊断实验：通话消啸PAPR阈值10"
+    depends on UR_HOWL_SUPPRESS_EXP && !UR_HOWL_PAPR12_EXP
+    default n
+    help
+        用于真实设备短时对照PAPR阈值10，其他参数不变；必须验证真实反馈与语音。
+
+config UR_HOWL_PAPR12_EXP
+    bool "诊断实验：通话消啸PAPR阈值12"
+    depends on UR_HOWL_SUPPRESS_EXP
+    default n
+    help
+        用于真实设备短时对照数字基准筛选出的PAPR阈值12，其他参数不变。
+        必须验证反馈抑制及语音清晰度，不能仅凭数字样本作为正式配置。
+
+config UR_WATCHER_AEC_VOIP_EXP
+    bool "诊断实验：Watcher 通话 AEC 改用 VOIP 低开销模式并启用非线性抑制"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_HUMAN_CALL_UDP_AV
+    default n
+    help
+        仅用于真机对照：把双机对放啸叫的 AEC 从 SR_HIGH_PERF（无非线性抑制）
+        切到 VOIP_LOW_COST + NLP_AGGR，并在启动日志输出实际模式与档位。
+        该模式曾实测消啸但单核占用升高，必须同时观察音频帧率与相机出帧；
+        正式行为不变，验证后按结论决定转正或回退。
+
+config UR_VIDEO_PSRAM_DRAW_EXP
+    bool "诊断实验：通话远端画面单次PSRAM绘制缓冲"
+    depends on BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && UR_HUMAN_CALL_UDP_AV && \
+        UR_VIDEO_FRAME_TRACE
+    default n
+    help
+        仅用于诊断对照：把LVGL绘制缓冲改到PSRAM并加高到240行，让240×240远端
+        脏区在一次刷新内绘完；flush仍转入16行内部DMA条带，不依赖PSRAM直接DMA。
+        不改变像素格式和显示合同，需真机验证内存、画面完整性和帧率。
+
+config UR_HOWL_BENCH_EXP
+    bool "诊断实验：脱离通话的消啸算法数字基准"
+    depends on UR_HOWL_SUPPRESS_EXP
+    default n
+    help
+        仅限受控诊断固件：通过串口输入和输出有界PCM数据，独立运行消啸库。
+        不连接麦克风、扬声器或通话；结果不能代替真实声学回授和端到端验证。
+
+config UR_HOWL_SUPPRESS_EXP
+    bool "诊断实验：通话上行FFT自适应啸叫抑制"
+    depends on UR_AFE_PAIR_TRACE && BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    default n
+    help
+        复用 esp_audio_effects 的 Howl 组件，在 Watcher UDP 通话上行 AFE 输出之后、
+        Opus 编码之前按库帧长做FFT自适应啸叫抑制，切断本机拾取对端扬声器声再回传
+        的跨设备回路；不设固定窄带频率、不调用户音量。块长由库查询（16k单声道通常
+        512样本/32ms），上行首帧最多引入一个库帧的固定启动延迟；通话开始重建句柄，
+        不跨通话共享历史。阈值取组件示例的实时调参，属实验值需真机微调；打开/失败时
+        回退直通并明确报告。随 AFE 双流诊断包显式开启，默认关闭且正式行为不变。
 
 config UR_PLATFORM_BASE_URL
     string "联犀平台 HTTP 基址"

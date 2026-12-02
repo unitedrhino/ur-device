@@ -150,6 +150,10 @@ if(CONFIG_UR_BLE_PROVISION)
     list(APPEND SOURCES "unitedrhino/ur_ble_provision.c")
 endif()
 
+if(CONFIG_UR_SERIAL_WIFI_CONFIG)
+    list(APPEND SOURCES "unitedrhino/ur_serial_provision.cc")
+endif()
+
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "unitedrhino" "signaling")
 # 坦克板级复用设备核心的灯效、运动与去抖实现。
 list(APPEND INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../device-runtime/include")
@@ -1228,6 +1232,11 @@ if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
         esp_driver_sdmmc
         sdmmc
     )
+endif()
+# 依赖扫描早于 Kconfig，组件需求不能依赖配置选项；按自带 USB Serial/JTAG 的芯片目标加入驱动依赖，
+# 换网源文件是否编译仍由 UR_SERIAL_WIFI_CONFIG 决定。
+if(IDF_TARGET MATCHES "^(esp32s3|esp32c3|esp32c5|esp32c6|esp32c61|esp32h2|esp32h21|esp32h4|esp32p4)$")
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
 # 依赖扫描早于Kconfig；使用已知芯片而非板型条件，确保首次配置能找到触摸驱动。
 if(IDF_TARGET STREQUAL "esp32s3")

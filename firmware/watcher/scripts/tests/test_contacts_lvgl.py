@@ -250,7 +250,7 @@ int main() {
   render("contacts-return");
   press(watcher::MenuTarget::Back);
   render("home-directory");
-  model.Handle(watcher::MenuInput::LongPress, 100);
+  model.TouchTarget(watcher::MenuTarget::Settings, model.Revision(), 100);
   render("settings");
   auto* network_button = view.ButtonFor(watcher::MenuTarget::Network);
   auto* volume_button = view.ButtonFor(watcher::MenuTarget::Volume);

@@ -18,6 +18,9 @@
 #include "jpeg_decoder.h"
 #include "watcher_call_jpeg.h"
 #endif
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+#include "boards/sensecap-watcher/watcher_video_frame_trace.h"
+#endif
 #if CONFIG_BOARD_TYPE_ESP_SPARKBOT
 #include "boards/espressif/esp-sparkbot/sparkbot_jpeg_cadence.h"
 #endif
@@ -45,10 +48,25 @@ public:
                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
     }
     // Submit 只替换一张有界最新图；网络任务不解码或等待屏幕锁。
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    void Submit(std::vector<uint8_t> image, watcher::video_trace::FrameTag trace_tag) {
+#else
     void Submit(std::vector<uint8_t> image) {
+#endif
         if (image.empty() || image.size() > ur::device::UdpAV::kMaxJPEG || disabled_.load())
             return;
         std::lock_guard<std::mutex> lock(mutex_);
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+        auto& trace = watcher::video_trace::Ledger::Instance();
+        if (!latest_.empty()) {
+            trace.Count(watcher::video_trace::Counter::kDecodeQueueOverwrites);
+            if (latest_trace_tag_.valid)
+                trace.RecordQueueOverwrite(latest_trace_tag_, esp_timer_get_time());
+        }
+        if (trace_tag.valid)
+            trace.RecordQueueSubmit(trace_tag, esp_timer_get_time());
+        latest_trace_tag_ = trace_tag;
+#endif
         latest_ = std::move(image);
         received_ = esp_timer_get_time() / 1000;
         submitted_.fetch_add(1, std::memory_order_relaxed);
@@ -83,16 +101,18 @@ private:
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_HUMAN_CALL_UDP_AV && \
     CONFIG_JD_USE_ROM
         // ROM TJpgD推荐3.1KB工作区；固定4KB PSRAM避免SIMD解码器占用紧缺内部DMA堆。
+        // 工作区与输出缓冲按64字节（PSRAM缓存行）对齐，逐行写RGB565不跨缓存行。
         constexpr size_t kRomWorkBytes = 4096;
         auto* work = static_cast<uint8_t*>(
-            heap_caps_aligned_alloc(16, kRomWorkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            heap_caps_aligned_alloc(64, kRomWorkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         bool ready = work != nullptr;  // 回退上下文逐帧创建并释放，不持有内部工作区。
 #else
         bool ready = jpeg_dec_open(&cfg, &decoder) == JPEG_ERR_OK;
 #endif
         for (auto& p : buffers) {
+            // 输出缓冲同步按64字节缓存行对齐（115200 本身是64的倍数，仍须起点对齐）。
             p = static_cast<uint8_t*>(
-                heap_caps_aligned_alloc(16, 240 * 240 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                heap_caps_aligned_alloc(64, 240 * 240 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             ready = ready && p;
         }
         ur::device::RemoteVideoGate gate;
@@ -193,12 +213,24 @@ private:
 #endif
             std::vector<uint8_t> image;
             int64_t received = 0;
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+            watcher::video_trace::FrameTag trace_tag;
+#endif
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 image.swap(latest_);
                 received = received_;
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                trace_tag = latest_trace_tag_;
+                latest_trace_tag_ = {};
+#endif
             }
             if (image.empty() || now - received >= 500) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                if (!image.empty() && trace_tag.valid)
+                    watcher::video_trace::Ledger::Instance().RecordDecodeFinish(
+                        trace_tag, 1, esp_timer_get_time());
+#endif
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
@@ -206,6 +238,15 @@ private:
             cadence.Mark(now);
 #endif
             const auto started = esp_timer_get_time();
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+            auto& trace = watcher::video_trace::Ledger::Instance();
+            if (trace_tag.valid)
+                trace.RecordDecodeStart(trace_tag, started);
+            const auto trace_decode_failed = [&] {
+                if (trace_tag.valid)
+                    trace.RecordDecodeFinish(trace_tag, 2, esp_timer_get_time());
+            };
+#endif
             int width = 0, height = 0;  // 回调尺寸必须对应本次实际解码成功的图片。
 #if CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER && CONFIG_UR_HUMAN_CALL_UDP_AV && \
     CONFIG_JD_USE_ROM
@@ -222,8 +263,12 @@ private:
                 esp_jpeg_image_output_t output{};  // 解码器返回尺寸须与预检一致，避免误提交缓冲。
                 if (esp_jpeg_decode(&rom_cfg, &output) != ESP_OK || output.width != width ||
                     output.height != height ||
-                    output.output_len != static_cast<size_t>(width * height * 2))
+                    output.output_len != static_cast<size_t>(width * height * 2)) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                    trace_decode_failed();
+#endif
                     continue;
+                }
             } else
 #endif
             {
@@ -237,8 +282,12 @@ private:
                     jpeg_dec_open(&cfg, &active_decoder);  // 句柄和创建结果分别核对。
                 fallback_decoder.reset(active_decoder);
                 if (opened != JPEG_ERR_OK || !active_decoder ||
-                    heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192)
+                    heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                    trace_decode_failed();
+#endif
                     continue;
+                }
 #else
                 auto* active_decoder = decoder;  // 其他构建保留原来的整通话上下文。
 #endif
@@ -248,21 +297,43 @@ private:
                 io.inbuf_len = image.size();
                 if (jpeg_dec_parse_header(active_decoder, &io, &header) != JPEG_ERR_OK ||
                     header.width <= 0 || header.height <= 0 || header.width > 240 ||
-                    header.height > 240)
+                    header.height > 240) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                    trace_decode_failed();
+#endif
                     continue;
+                }
                 int output_size = 0;
                 if (jpeg_dec_get_outbuf_len(active_decoder, &output_size) != JPEG_ERR_OK ||
-                    output_size != header.width * header.height * 2)
+                    output_size != header.width * header.height * 2) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                    trace_decode_failed();
+#endif
                     continue;
+                }
                 io.outbuf = buffers[index];
-                if (jpeg_dec_process(active_decoder, &io) != JPEG_ERR_OK)
+                if (jpeg_dec_process(active_decoder, &io) != JPEG_ERR_OK) {
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+                    trace_decode_failed();
+#endif
                     continue;
+                }
                 width = header.width;
                 height = header.height;
             }
             const auto decoded_at = esp_timer_get_time();
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+            if (trace_tag.valid)
+                trace.RecordDecodeFinish(trace_tag, 3, decoded_at);
+            {
+                watcher::video_trace::Ledger::UiFrameScope frame_scope(trace_tag);
+                if (callback_)
+                    callback_(buffers[index], width, height);
+            }
+#else
             if (callback_)
                 callback_(buffers[index], width, height);
+#endif
             shown = true;
             shown_at = received;
             index ^= 1;
@@ -306,6 +377,9 @@ private:
 #endif
     std::mutex mutex_;                    // 仅保护单帧交换。
     std::vector<uint8_t> latest_;         // 最多48KiB。
+#if CONFIG_UR_VIDEO_FRAME_TRACE && CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER
+    watcher::video_trace::FrameTag latest_trace_tag_;  // 最新待解码JPEG对应的远端源帧键。
+#endif
     int64_t received_ = 0;                // 最新图单调到达时间。
     std::atomic<unsigned> submitted_{0};  // 已交给解码队列的完整JPEG数。
     unsigned decoded_ = 0;                // 已完成JPEG解码并提交回调的帧数。

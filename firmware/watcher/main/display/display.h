@@ -64,6 +64,17 @@ public:
     virtual void SetupUI() { setup_ui_called_ = true; }
     virtual bool IsMonochrome() const { return false; }
     virtual bool SupportsGuiOperations() const { return false; }
+    // SubmitDirectVideoFrame 由通话页面在显示锁内调用，把RGB565帧直接写入面板区域；
+    // 默认实现不支持，返回false由调用方回退到LVGL绘制。
+    virtual bool SubmitDirectVideoFrame(const std::uint8_t* rgb565, int width, int height, int x,
+                                        int y) {
+        (void)rgb565;
+        (void)width;
+        (void)height;
+        (void)x;
+        (void)y;
+        return false;
+    }
     virtual void SetHideSubtitle(bool hide) { (void)hide; }
     virtual bool InsertAnimDialog(const char* name, uint32_t duration_ms) {
         (void)name;

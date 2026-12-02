@@ -9,12 +9,16 @@
 #   ENABLE_BT             是否启用蓝牙协议栈（默认 1；正式 Watcher 固件必须保持开启）
 #   ENABLE_UR_AI_E2E_TEST 是否嵌入语音测试音频并注册 ur_ai_e2e（默认 0）
 #   ENABLE_UR_AI_SIGNALING 语音会话是否走统一信令新版协议（默认 0）
-#   ENABLE_UR_AI_SIGNALING_DEVICE_AEC 是否声明设备侧软件回采 AEC（默认 0；需回灌实测后开启）
+#   ENABLE_UR_AI_SIGNALING_DEVICE_AEC 是否向平台声明设备侧软件回采 AEC（默认 0；需回灌实测后开启）。
+#     Watcher 不受此开关影响：板级固定编译软件回采 AEC 引擎路径（参考仍走硬件同步通道）。
 #   ENABLE_UR_AI_SIGNALING_WEBRTC 信令媒体走 WebRTC esp_peer（默认 0；48k/20ms）
 #   Watcher 固定采用 partitions/v2/32m-video.csv：OTA 6M、assets@0xE00000。
 #   旧 4M 分区设备不能通过普通 OTA 切换分区表，须先核实设备布局并使用受控迁移流程。
 #   坦克统一信令正式形态固定为信令 + 设备 AEC + WebRTC + UDP 音视频；E2E 仅在测试包显式开启。
 #   ENABLE_UR_UDP_TX_TRACE 是否观察固定SDK的netif交接与Wi-Fi回调（默认0，仅诊断包）
+#   ENABLE_UR_AFE_PAIR_TRACE 是否编入Watcher AFE输入/处理输出诊断（默认0，仅诊断包）
+#   ENABLE_UR_HOWL_SUPPRESS_EXP 是否启用通话上行FFT自适应啸叫抑制实验（默认0，仅诊断实验包）
+#   ENABLE_UR_VIDEO_FRAME_TRACE 是否编入通话视频逐帧诊断（默认0，仅Watcher双端诊断包）
 #   UR_FIRMWARE_VERSION   固件版本（默认 2.8.3；保留平台旧版记录，不覆盖同版本镜像）
 #   SDKCONFIG_EXTRA       额外 sdkconfig 追加项（可选，调试用）
 set -e
@@ -39,6 +43,9 @@ ENABLE_UR_AI_SIGNALING_DEVICE_AEC="${ENABLE_UR_AI_SIGNALING_DEVICE_AEC:-0}"
 ENABLE_UR_AI_SIGNALING_WEBRTC="${ENABLE_UR_AI_SIGNALING_WEBRTC:-0}"
 ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO="${ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO:-0}"
 ENABLE_UR_UDP_TX_TRACE="${ENABLE_UR_UDP_TX_TRACE:-0}"
+ENABLE_UR_AFE_PAIR_TRACE="${ENABLE_UR_AFE_PAIR_TRACE:-0}"
+ENABLE_UR_HOWL_SUPPRESS_EXP="${ENABLE_UR_HOWL_SUPPRESS_EXP:-0}"
+ENABLE_UR_VIDEO_FRAME_TRACE="${ENABLE_UR_VIDEO_FRAME_TRACE:-0}"
 UR_FIRMWARE_VERSION="${UR_FIRMWARE_VERSION:-2.8.3}"
 SDKCONFIG_EXTRA="${SDKCONFIG_EXTRA:-}"
 # 坦克与 Watcher 共用工程，但板型、Flash 分区和构建形态必须分别校验。
@@ -80,6 +87,38 @@ case "$UR_BOARD" in
     ;;
   *) echo "不支持的 UR_BOARD: $UR_BOARD" >&2; exit 1 ;;
 esac
+case "$ENABLE_UR_AFE_PAIR_TRACE" in
+  0) ;;
+  1)
+    if [ "$UR_BOARD" != "sensecap-watcher" ] ||
+       [ "$ENABLE_UR_AI_E2E_TEST" != "0" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING" != "1" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING_WEBRTC" != "1" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO" != "1" ]; then
+      echo "AFE双通道诊断仅支持关闭E2E注入并启用信令、WebRTC视频的Watcher UDP音视频构建" >&2; exit 1
+    fi ;;
+  *) echo "ENABLE_UR_AFE_PAIR_TRACE 仅支持0或1" >&2; exit 1 ;;
+esac
+case "$ENABLE_UR_HOWL_SUPPRESS_EXP" in
+  0) ;;
+  1)
+    if [ "$ENABLE_UR_AFE_PAIR_TRACE" != "1" ] || [ "$UR_BOARD" != "sensecap-watcher" ]; then
+      echo "Howl啸叫抑制实验只能随Watcher AFE双流诊断包启用" >&2; exit 1
+    fi ;;
+  *) echo "ENABLE_UR_HOWL_SUPPRESS_EXP 仅支持0或1" >&2; exit 1 ;;
+esac
+case "$ENABLE_UR_VIDEO_FRAME_TRACE" in
+  0) ;;
+  1)
+    if [ "$UR_BOARD" != "sensecap-watcher" ] ||
+       [ "$ENABLE_UR_AI_E2E_TEST" != "0" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING" != "1" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING_WEBRTC" != "1" ] ||
+       [ "$ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO" != "1" ]; then
+      echo "视频逐帧诊断仅支持关闭E2E注入并启用信令、WebRTC视频的Watcher UDP音视频构建" >&2; exit 1
+    fi ;;
+  *) echo "ENABLE_UR_VIDEO_FRAME_TRACE 仅支持0或1" >&2; exit 1 ;;
+esac
 # 私有回调仅允许显式诊断包及已审查SDK；不在普通验收或其他镜像上自动启用。
 case "$ENABLE_UR_UDP_TX_TRACE" in
   0) ;;
@@ -105,6 +144,9 @@ docker run --rm \
   -e ENABLE_UR_AI_SIGNALING_WEBRTC="$ENABLE_UR_AI_SIGNALING_WEBRTC" \
   -e ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO="$ENABLE_UR_AI_SIGNALING_WEBRTC_VIDEO" \
   -e ENABLE_UR_UDP_TX_TRACE="$ENABLE_UR_UDP_TX_TRACE" \
+  -e ENABLE_UR_AFE_PAIR_TRACE="$ENABLE_UR_AFE_PAIR_TRACE" \
+  -e ENABLE_UR_HOWL_SUPPRESS_EXP="$ENABLE_UR_HOWL_SUPPRESS_EXP" \
+  -e ENABLE_UR_VIDEO_FRAME_TRACE="$ENABLE_UR_VIDEO_FRAME_TRACE" \
   -e SDKCONFIG_EXTRA="$SDKCONFIG_EXTRA" \
   -e WATCHER_BUILD_UID="$(id -u)" -e WATCHER_BUILD_GID="$(id -g)" \
   "$IDF_IMAGE" bash -c '
@@ -131,7 +173,7 @@ rm -rf build sdkconfig sdkconfig.old
 cp sdkconfig.defaults sdkconfig
 echo "CONFIG_IDF_TARGET=\"esp32s3\"" >> sdkconfig
 # set-target 已写入大量“未启用”项；Kconfig 遇到同名重复项会保留旧值，因此注入前必须同时删除旧的 y/n 形式。
-sed -i -E "/^(# )?CONFIG_(FREERTOS_HZ|LV_FONT_MONTSERRAT_48|BOARD_TYPE_.*|ESPTOOLPY_FLASHSIZE.*|ESPTOOLPY_FLASHMODE.*|PARTITION_TABLE_CUSTOM|PARTITION_TABLE_CUSTOM_FILENAME|MBEDTLS_SSL_DTLS_SRTP|MBEDTLS_SSL_PROTO_DTLS|MBEDTLS_X509_CRT_WRITE_C|MBEDTLS_X509_CREATE_C|MBEDTLS_SSL_KEEP_PEER_CERTIFICATE|MBEDTLS_PLATFORM_MEMORY|MBEDTLS_PLATFORM_C|BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH|ESPTOOLPY_FLASH_MODE_AUTO_DETECT|IDF_EXPERIMENTAL_FEATURES|BOOTLOADER_APP_ROLLBACK_ENABLE|UR_PLATFORM_OTA|UR_AI|UR_AI_E2E_TEST|UR_AI_SIGNALING|UR_AI_SIGNALING_DEVICE_AEC|UR_AI_SIGNALING_WEBRTC|UR_AI_SIGNALING_WEBRTC_VIDEO|UR_SOFTWARE_AEC|UR_UDP_TX_TRACE|UR_PLATFORM_BASE_URL|UR_PRODUCT_ID|UR_PRODUCT_SECRET|UR_BLE_PROVISION|OTA_URL|WAKE_WORD_DISABLED|USE_ESP_WAKE_WORD|USE_AFE_WAKE_WORD|USE_CUSTOM_WAKE_WORD|USE_MULTILINE_CHAT_MESSAGE|SEND_WAKE_WORD_DATA|BT_ENABLED|BT_BLUEDROID_ENABLED|BT_CONTROLLER_ENABLED|BT_BLE_ENABLED|BT_GATTS_ENABLE|BT_BLE_42_FEATURES_SUPPORTED|BT_BLE_50_FEATURES_SUPPORTED)(=.*| is not set)$/d" sdkconfig &&
+sed -i -E "/^(# )?CONFIG_(FREERTOS_HZ|LV_FONT_MONTSERRAT_48|BOARD_TYPE_.*|ESPTOOLPY_FLASHSIZE.*|ESPTOOLPY_FLASHMODE.*|PARTITION_TABLE_CUSTOM|PARTITION_TABLE_CUSTOM_FILENAME|MBEDTLS_SSL_DTLS_SRTP|MBEDTLS_SSL_PROTO_DTLS|MBEDTLS_X509_CRT_WRITE_C|MBEDTLS_X509_CREATE_C|MBEDTLS_SSL_KEEP_PEER_CERTIFICATE|MBEDTLS_PLATFORM_MEMORY|MBEDTLS_PLATFORM_C|BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH|ESPTOOLPY_FLASH_MODE_AUTO_DETECT|IDF_EXPERIMENTAL_FEATURES|BOOTLOADER_APP_ROLLBACK_ENABLE|UR_PLATFORM_OTA|UR_AI|UR_AI_E2E_TEST|UR_AI_SIGNALING|UR_AI_SIGNALING_DEVICE_AEC|UR_AI_SIGNALING_WEBRTC|UR_AI_SIGNALING_WEBRTC_VIDEO|UR_SOFTWARE_AEC|UR_UDP_TX_TRACE|UR_AFE_PAIR_TRACE|UR_HOWL_SUPPRESS_EXP|UR_VIDEO_FRAME_TRACE|UR_PLATFORM_BASE_URL|UR_PRODUCT_ID|UR_PRODUCT_SECRET|UR_BLE_PROVISION|OTA_URL|WAKE_WORD_DISABLED|USE_ESP_WAKE_WORD|USE_AFE_WAKE_WORD|USE_CUSTOM_WAKE_WORD|USE_MULTILINE_CHAT_MESSAGE|SEND_WAKE_WORD_DATA|BT_ENABLED|BT_BLUEDROID_ENABLED|BT_CONTROLLER_ENABLED|BT_BLE_ENABLED|BT_GATTS_ENABLE|BT_BLE_42_FEATURES_SUPPORTED|BT_BLE_50_FEATURES_SUPPORTED)(=.*| is not set)$/d" sdkconfig &&
 # 坦克 USB 控制台选择与默认 UART 配置互斥。
 if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
   sed -i -E "/^(# )?CONFIG_ESP_CONSOLE_(UART_DEFAULT|UART_CUSTOM|USB_SERIAL_JTAG|USB_CDC|NONE)(=.*| is not set)$/d" sdkconfig
@@ -153,6 +195,11 @@ if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
   printf "CONFIG_UR_AI_SIGNALING=y\n" >> sdkconfig
   if [ "$ENABLE_UR_AI_SIGNALING_DEVICE_AEC" = "1" ]; then
     printf "CONFIG_UR_AI_SIGNALING_DEVICE_AEC=y\nCONFIG_UR_SOFTWARE_AEC=y\n" >> sdkconfig
+  elif [ "$UR_BOARD_NAME" = "sensecap-watcher" ]; then
+    # Watcher 板级 config.json 固定启用软件回采 AEC 引擎路径：通话开始时显式开启 AEC 的代码
+    # 由该宏编译，缺省关闭会让 AFE 在唤醒词停用后主动关闭 AEC。硬件同步参考（ES7243E 左声道）
+    # 优先于软件回采，参考来源不受本宏影响；向平台声明设备 AEC 仍由上方开关单独控制。
+    printf "# CONFIG_UR_AI_SIGNALING_DEVICE_AEC is not set\nCONFIG_UR_SOFTWARE_AEC=y\n" >> sdkconfig
   else
     printf "# CONFIG_UR_AI_SIGNALING_DEVICE_AEC is not set\n" >> sdkconfig
     printf "# CONFIG_UR_SOFTWARE_AEC is not set\n" >> sdkconfig
@@ -167,6 +214,11 @@ if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
     if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
       printf "CONFIG_UR_HUMAN_CALL_UDP_AV=y\n" >> sdkconfig
     fi
+    if [ "$UR_BOARD_NAME" = "sensecap-watcher" ]; then
+      # Watcher 改走 esp_new_jpeg 软件解码：ROM TJpgD 解 240x240 RGB565 约 200ms/帧，
+      # 与通话 AEC 并发时持续超过慢帧阈值；同场景软件解码实测 0 慢帧（2.14.704）。
+      printf "# CONFIG_JD_USE_ROM is not set\n" >> sdkconfig
+    fi
     # UDP AV 视频与音频共用信令任务，突发分片需要更大的 lwIP 接收邮箱，避免
     # 任务短时执行编解码时整帧缺片；仅视频形态启用，不改变纯音频默认值。
     printf "CONFIG_LWIP_UDP_RECVMBOX_SIZE=64\n" >> sdkconfig
@@ -180,6 +232,21 @@ if [ "$ENABLE_UR_UDP_TX_TRACE" = "1" ]; then
   printf "CONFIG_UR_UDP_TX_TRACE=y\n" >> sdkconfig
 else
   printf "# CONFIG_UR_UDP_TX_TRACE is not set\n" >> sdkconfig
+fi &&
+if [ "$ENABLE_UR_AFE_PAIR_TRACE" = "1" ]; then
+  printf "CONFIG_UR_AFE_PAIR_TRACE=y\n" >> sdkconfig
+else
+  printf "# CONFIG_UR_AFE_PAIR_TRACE is not set\n" >> sdkconfig
+fi &&
+if [ "$ENABLE_UR_HOWL_SUPPRESS_EXP" = "1" ]; then
+  printf "CONFIG_UR_HOWL_SUPPRESS_EXP=y\n" >> sdkconfig
+else
+  printf "# CONFIG_UR_HOWL_SUPPRESS_EXP is not set\n" >> sdkconfig
+fi &&
+if [ "$ENABLE_UR_VIDEO_FRAME_TRACE" = "1" ]; then
+  printf "CONFIG_UR_VIDEO_FRAME_TRACE=y\n" >> sdkconfig
+else
+  printf "# CONFIG_UR_VIDEO_FRAME_TRACE is not set\n" >> sdkconfig
 fi &&
 # esp_peer 为组件级依赖（所有形态都会编译）：mbedTLS DTLS-SRTP 链
 # use_srtp ← PROTO_DTLS（IDF6 默认关）与自签证书链 X509 CRT WRITE ←
@@ -229,6 +296,14 @@ if [ "$ENABLE_UR_AI_E2E_TEST" = "1" ]; then
 else
   grep -Fqx "# CONFIG_UR_AI_E2E_TEST is not set" sdkconfig || { echo "正式固件意外启用了语音 E2E" >&2; exit 1; }
 fi &&
+if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
+  if [ "$ENABLE_UR_AI_E2E_TEST" = "1" ]; then
+    # 测试包的串口 REPL 与串口换网争用同一驱动，Kconfig 隐藏该选项后不得残留开启值。
+    ! grep -Eq "^CONFIG_UR_SERIAL_WIFI_CONFIG=" sdkconfig || { echo "测试包不能同时启用串口换网与串口 REPL" >&2; exit 1; }
+  else
+    grep -Fqx "CONFIG_UR_SERIAL_WIFI_CONFIG=y" sdkconfig || { echo "坦克正式固件缺少串口换网配置" >&2; exit 1; }
+  fi
+fi &&
 if [ "$ENABLE_UR_AI_SIGNALING" = "1" ]; then
   grep -Fqx "CONFIG_UR_AI_SIGNALING=y" sdkconfig || { echo "缺少统一信令配置" >&2; exit 1; }
   if [ "$UR_BOARD_NAME" = "esp-sparkbot" ]; then
@@ -248,6 +323,30 @@ if [ "$ENABLE_UR_UDP_TX_TRACE" = "1" ]; then
 else
   # E2E依赖关闭时Kconfig会省略该选项；拒绝显式赋值，实际ELF继续校验诊断符号隔离。
   test -r sdkconfig && ! grep -Eq "^CONFIG_UR_UDP_TX_TRACE=" sdkconfig || { echo "默认固件意外启用了Wi-Fi发送诊断" >&2; exit 1; }
+fi &&
+if [ "$ENABLE_UR_AFE_PAIR_TRACE" = "1" ]; then
+  grep -Fqx "CONFIG_UR_AFE_PAIR_TRACE=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AI_SIGNALING=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AI_SIGNALING_WEBRTC=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_HUMAN_CALL_UDP_AV=y" sdkconfig &&
+  ! grep -Fqx "CONFIG_UR_SERIAL_WIFI_CONFIG=y" sdkconfig || { echo "AFE双通道诊断需要串口REPL，不能启用串口换网" >&2; exit 1; }
+else
+  ! grep -Eq "^CONFIG_UR_AFE_PAIR_TRACE=y$" sdkconfig || { echo "默认固件意外启用了AFE双通道诊断" >&2; exit 1; }
+fi &&
+if [ "$ENABLE_UR_HOWL_SUPPRESS_EXP" = "1" ]; then
+  grep -Fqx "CONFIG_UR_HOWL_SUPPRESS_EXP=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AFE_PAIR_TRACE=y" sdkconfig || { echo "Howl实验必须随AFE双流诊断启用" >&2; exit 1; }
+else
+  ! grep -Eq "^CONFIG_UR_HOWL_SUPPRESS_EXP=y$" sdkconfig || { echo "默认固件意外启用了Howl实验" >&2; exit 1; }
+fi &&
+if [ "$ENABLE_UR_VIDEO_FRAME_TRACE" = "1" ]; then
+  grep -Fqx "CONFIG_UR_VIDEO_FRAME_TRACE=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AI_SIGNALING=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO=y" sdkconfig &&
+  grep -Fqx "CONFIG_UR_HUMAN_CALL_UDP_AV=y" sdkconfig || { echo "视频逐帧诊断配置不完整" >&2; exit 1; }
+else
+  ! grep -Eq "^CONFIG_UR_VIDEO_FRAME_TRACE=y$" sdkconfig || { echo "默认固件意外启用了视频逐帧诊断" >&2; exit 1; }
 fi &&
 grep -Fqx "CONFIG_UR_PRODUCT_ID=\"$UR_PRODUCT_ID\"" sdkconfig &&
 grep -Fqx "CONFIG_UR_PRODUCT_SECRET=\"$UR_PRODUCT_SECRET\"" sdkconfig &&

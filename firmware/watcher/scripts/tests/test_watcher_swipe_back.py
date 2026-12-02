@@ -25,7 +25,7 @@ int main() {
     for (int round = 0; round < 10; ++round) {
         MenuModel model;
         assert(Back(model) == MenuAction::None && model.Page() == MenuPage::Home);
-        model.Handle(MenuInput::LongPress, 1);
+        model.TouchTarget(MenuTarget::Settings, model.Revision(), 1);
         const auto old_revision = model.Revision();
         model.TouchTarget(MenuTarget::Network, old_revision, 2);
         assert(model.Page() == MenuPage::Network);

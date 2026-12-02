@@ -28,7 +28,7 @@ int main() {
     assert(model.Handle(MenuInput::DoubleClick, 5) == MenuAction::Mirror);
     assert(model.Page() == MenuPage::Home);
     assert(model.Handle(MenuInput::DoubleClick, 6) == MenuAction::Photo);
-    model.Handle(MenuInput::LongPress, 7);
+    model.TouchTarget(MenuTarget::Settings, model.Revision(), 7);
     assert(model.Handle(MenuInput::DoubleClick, 8) == MenuAction::None);
     assert(model.Page() == MenuPage::Main);
 }
@@ -129,7 +129,7 @@ int main() {
         assert(board.Value(MenuAction::Mirror)==0);
         board.RenderMenu();
         assert(!lv_obj_has_flag(board.home_menu_,LV_OBJ_FLAG_HIDDEN));
-        assert(model.Handle(MenuInput::LongPress,++now)==MenuAction::CloseChat);
+        assert(model.TouchTarget(MenuTarget::Settings,model.Revision(),++now)==MenuAction::CloseChat);
         board.RenderMenu();
         assert(lv_screen_active()==board.menu_page_.screen);
         assert(model.TouchItem(7,model.Revision(),++now)==MenuAction::Mirror);

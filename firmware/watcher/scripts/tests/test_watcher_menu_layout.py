@@ -172,7 +172,7 @@ int main() {
     board.Setup();
     // 逐个经过七个焦点并返回首页，验证首尾及跨页恢复，不借新窗口覆盖失败位置。
     for (int round = 0; round < 10; ++round) {
-        board.menu_model_.Handle(watcher::MenuInput::LongPress, lv_tick_get());
+        board.menu_model_.TouchTarget(watcher::MenuTarget::Settings, board.menu_model_.Revision(), lv_tick_get());
         assert(board.menu_model_.Page() == watcher::MenuPage::Main);
         for (size_t item = 0; item < 7; ++item) {
             board.RenderMenu();

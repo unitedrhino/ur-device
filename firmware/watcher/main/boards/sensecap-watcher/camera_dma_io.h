@@ -4,6 +4,7 @@
 #include <esp_heap_caps.h>
 #include <sscma_client_io_interface.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -11,7 +12,8 @@
 class CameraDmaIo final : public sscma_client_io_t {
 public:
     // 构造时预留一块16字节对齐的DMA区；失败时读流显式返回内存不足，不进入危险驱动路径。
-    explicit CameraDmaIo(sscma_client_io_t* inner) : inner_(inner) {
+    explicit CameraDmaIo(sscma_client_io_t* inner, const std::atomic<bool>* jpeg_only = nullptr)
+        : inner_(inner), jpeg_only_(jpeg_only) {
         handle = inner->handle;
         buffer_ = static_cast<uint8_t*>(heap_caps_aligned_alloc(
             16, kBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
@@ -29,7 +31,14 @@ public:
         };
         available = [](sscma_client_io_t* io, size_t* size) {
             auto* self = static_cast<CameraDmaIo*>(io);
-            return self->inner_->available(self->inner_, size);
+            const auto result = self->inner_->available(self->inner_, size);
+#if CONFIG_UR_CAMERA_READ_CAP_EXP
+            if (result == ESP_OK && size != nullptr && self->jpeg_only_ != nullptr &&
+                self->jpeg_only_->load(std::memory_order_relaxed)) {
+                *size = std::min(*size, kReadBatchBytes);
+            }
+#endif
+            return result;
         };
         read = [](sscma_client_io_t* io, void* data, size_t size) {
             return static_cast<CameraDmaIo*>(io)->Read(data, size);
@@ -65,7 +74,11 @@ private:
     }
     static constexpr size_t kBufferBytes = 4096;   // 唯一常驻内部DMA区，避免每帧重新分配。
     static constexpr size_t kAlignedChunk = 4092;  // 小于供应商4095字节包上限的最大四字节倍数。
+#if CONFIG_UR_CAMERA_READ_CAP_EXP
+    static constexpr size_t kReadBatchBytes = 2 * kAlignedChunk;  // 满批只需两次读命令，避免尾块再等待一次。
+#endif
     sscma_client_io_t* inner_;                     // 原SPI实现，仅借用。
+    const std::atomic<bool>* jpeg_only_;           // 通话直传状态，由相机拥有。
     uint8_t* buffer_ = nullptr;                    // Read独占的DMA区；成功后才向调用方复制数据。
     std::mutex read_mutex_;                        // 防止并发读复用同一块DMA缓冲。
 };
