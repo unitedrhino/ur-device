@@ -62,6 +62,10 @@ function send(value) {
       body.length > 65536 || socket.bufferedAmount > 65536) { stop(); return false; }
   socket.send(body); return true;
 }
+// ipcFailure 关联实际浏览器Peer租约和媒体代次，迟到旧失败不能结束后继Peer。
+function ipcFailure(sessionId, releaseId, mediaRevision) {
+  return {kind: 'ipcFailure', sessionId, releaseId, mediaRevision, reason: 'transportFailed'};
+}
 // release 只释放当前观看者，不清空其它观看者的源和Peer。
 function release(session) {
   const invitation = invitations.get(session);
@@ -88,7 +92,15 @@ function release(session) {
 async function stopped(value, human) {
   if (!value.releaseId) { release(value.sessionId); return; } // 旧宿主不引入新本地回执。
   const view = views.get(value.sessionId) || retiringViews.get(value.sessionId);
-  if (!view || view.releaseId !== value.releaseId || !!view.human !== human) return;
+  if (!view) {
+    if (!human && typeof value.releaseId === 'string' && Number.isSafeInteger(value.mediaRevision) &&
+        value.mediaRevision > 0 && !closed)
+      send({kind: 'ipcStopped', sessionId: value.sessionId, releaseId: value.releaseId,
+        mediaRevision: value.mediaRevision});  // 配置校验在采集前失败，原实例没有本地资源。
+    return;
+  }
+  if (view.releaseId !== value.releaseId || !!view.human !== human ||
+      (!human && value.mediaRevision !== view.mediaRevision)) return;
   release(value.sessionId);
   for (const pending of view.captureRequests) {
     try { const stream = await pending; for (const track of stream.getTracks()) track.stop(); }
@@ -96,7 +108,10 @@ async function stopped(value, human) {
   }
   if (retiringViews.get(value.sessionId) !== view) return;
   retiringViews.delete(value.sessionId);
-  if (!closed) send({kind: human ? 'callStopped' : 'ipcStopped', sessionId: value.sessionId, releaseId: value.releaseId});
+  if (!closed) send(human
+    ? {kind: 'callStopped', sessionId: value.sessionId, releaseId: value.releaseId}
+    : {kind: 'ipcStopped', sessionId: value.sessionId, releaseId: value.releaseId,
+      mediaRevision: view.mediaRevision});
 }
 // stop 桥断线/页面关闭后停止所有媒体，不依赖MQTT或云端结束事件。
 function stop() {
@@ -175,7 +190,14 @@ async function configure(value) {
   const validTrack = name => typeof name === 'string' && name.length > 0 && name.length <= 128 && !/[\x00-\x1f\x7f]/.test(name);
   const human = value.human === true;
   const talk = !human && typeof value.speakerTrack === 'string' && value.speakerTrack !== '';
-  if (value.releaseId !== undefined && (typeof value.releaseId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value.releaseId))) throw Error('invalid_release');
+  const mediaRevision = value.mediaRevision ?? 1;
+  const trackStates = value.trackStates ?? {};
+  const sourceTrackIds = [value.videoTrack, value.audioTrack].filter(Boolean);
+  if (!Number.isSafeInteger(mediaRevision) || mediaRevision < 1 ||
+      (!human && !talk && (!trackStates || typeof trackStates !== 'object' || Array.isArray(trackStates) ||
+        Object.entries(trackStates).some(([id, state]) => !sourceTrackIds.includes(id) ||
+          !['active', 'paused', 'stopped'].includes(state)))) ||
+      (value.releaseId !== undefined && (typeof value.releaseId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value.releaseId)))) throw Error('invalid_release');
   if (views.has(value.sessionId) || views.size >= 4 || typeof value.audio !== 'boolean' ||
       (value.audio && !validTrack(value.audioTrack)) ||
       (human && (!validTrack(value.speakerTrack) || !value.audio || !value.releaseId || !validTrack(value.cameraId) || [...views.values()].some(view => view.human))) ||
@@ -185,25 +207,42 @@ async function configure(value) {
                (value.audioTrack && !validTrack(value.audioTrack))))) throw Error('invalid_peer');
   const view = viewItem(value.sessionId, talk, human);
   view.releaseId = value.releaseId; // 仅原C++租约，不从控制消息改绑。
-  view.mediaRevision = 1; view.recovering = false; // 原端首次代次，重协商不改变采集意图。
+  view.mediaRevision = mediaRevision; view.recovering = false; // 原端代次，重协商不改变采集意图。
   view.speakerTrack = talk || human ? value.speakerTrack : ''; // 原邀请绑定，不从轨控制临时扩权。
-  view.capturePending = navigator.mediaDevices.getUserMedia({video: talk || !value.videoTrack ? false : {width: 640, height: 480, frameRate: 15},
-    audio: value.audio ? captureAudioOptions() : false});
+  const initialState = trackId => trackStates[trackId] || 'active';
+  const captureVideo = !talk && !!value.videoTrack && (!trackStates[value.videoTrack] || initialState(value.videoTrack) !== 'stopped');
+  const captureAudio = !!value.audio && (!trackStates[value.audioTrack] || initialState(value.audioTrack) !== 'stopped');
+  const captureOptions = {video: captureVideo ? {width: 640, height: 480, frameRate: 15} : false,
+    audio: captureAudio ? captureAudioOptions() : false};
+  view.capturePending = captureVideo || captureAudio
+    ? navigator.mediaDevices.getUserMedia(captureOptions)
+    : Promise.resolve(new MediaStream());
   view.captureRequests.add(view.capturePending);
   void view.capturePending.then(() => view.captureRequests.delete(view.capturePending), () => view.captureRequests.delete(view.capturePending));
   const stream = await view.capturePending;
   if (closed || view.closed) { for (const track of stream.getTracks()) track.stop(); return; }
-  view.stream = stream; view.video.srcObject = talk || !value.videoTrack ? null : stream;
-  if (stream.getVideoTracks().length !== (talk || !value.videoTrack ? 0 : 1) || stream.getAudioTracks().length !== (value.audio ? 1 : 0)) throw Error('unexpected_capture');
+  view.stream = stream; view.video.srcObject = talk || !captureVideo ? null : stream;
+  if (stream.getVideoTracks().length !== (captureVideo ? 1 : 0) ||
+      stream.getAudioTracks().length !== (captureAudio ? 1 : 0)) throw Error('unexpected_capture');
   view.sources = new Map(); // 邀请轨到真实sender，不能从控制命令临时扩大采集权限。
-  view.peer = new RTCPeerConnection({iceServers: []});
-  for (const track of stream.getTracks()) {
-    track.onended = () => { if (!view.closed) { release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId}); } };
-    const transceiver = view.peer.addTransceiver(track, {direction: human && track.kind === 'audio' ? 'sendrecv' : 'sendonly', streams: [stream]});
-    if (human && track.kind === 'audio') view.receiveTransceiver = transceiver;
-    const trackId = track.kind === 'video' ? value.videoTrack : value.audioTrack;
-    if (typeof trackId === 'string' && trackId) view.sources.set(trackId, {kind: track.kind, track, sender: transceiver.sender, state: 'active'});
-    if (track.kind === 'video') {
+  const iceServers = Array.isArray(value.iceServers) ? value.iceServers.map(server => ({
+    urls: server.urls,
+    ...(server.username ? {username: server.username} : {}),
+    ...(server.credential ? {credential: server.credential} : {}),
+  })) : [];
+  view.peer = new RTCPeerConnection({iceServers});
+  const addSource = async (kind, trackId, track, state) => {
+    if (track) {
+      track.onended = () => { if (!view.closed) { release(value.sessionId); send(human
+        ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId}
+        : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); } };
+    }
+    const transceiver = view.peer.addTransceiver(track || kind, {
+      direction: human && kind === 'audio' ? 'sendrecv' : 'sendonly',
+      ...(track ? {streams: [stream]} : {}),
+    });
+    if (human && kind === 'audio') view.receiveTransceiver = transceiver;
+    if (kind === 'video') {
       const codecs = RTCRtpSender.getCapabilities('video').codecs.filter(codec =>
         codec.mimeType.toLowerCase() === 'video/h264' && (codec.sdpFmtpLine || '').includes('packetization-mode=1'));
       if (!codecs.length) throw Error('h264_unavailable');
@@ -212,6 +251,32 @@ async function configure(value) {
       const codecs = RTCRtpSender.getCapabilities('audio').codecs.filter(codec => codec.mimeType.toLowerCase() === 'audio/opus');
       if (!codecs.length) throw Error('opus_unavailable');
       transceiver.setCodecPreferences(codecs);
+    }
+    if (track && state === 'paused') {
+      track.enabled = false;
+      await transceiver.sender.replaceTrack(null);
+    } else if (state === 'stopped') {
+      if (track) {
+        track.onended = null;
+        track.stop();
+        track = null;
+      }
+      await transceiver.sender.replaceTrack(null);
+    }
+    view.sources.set(trackId, {kind, track, sender: transceiver.sender, state});
+  };
+  if (!human && !talk) {
+    for (const [kind, trackId] of [['video', value.videoTrack], ['audio', value.audioTrack]]) {
+      if (!trackId) continue;
+      const state = initialState(trackId);
+      const track = stream.getTracks().find(item => item.kind === kind) || null;
+      await addSource(kind, trackId, track, state);
+    }
+  } else {
+    for (const track of stream.getTracks()) {
+      const trackId = track.kind === 'video' ? value.videoTrack : value.audioTrack;
+      const state = typeof trackId === 'string' && trackId ? initialState(trackId) : 'active';
+      await addSource(track.kind, trackId, track, state);
     }
   }
   if (!human) {
@@ -256,13 +321,13 @@ async function configure(value) {
         return;
       }
       if (event.transceiver !== view.receiveTransceiver || event.track.kind !== 'audio' || view.remoteTrack) {
-        event.track.stop(); release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId}); return;
+        event.track.stop(); release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); return;
       }
       view.remoteTrack = event.track;
       event.track.enabled = !view.speakerPaused;
       view.sink.srcObject = new MediaStream([event.track]);
-      event.track.onended = () => { if (!view.closed) { release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId}); } };
-      void renderRemote(view).catch(() => { if (!view.closed) { release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId}); } });
+      event.track.onended = () => { if (!view.closed) { release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); } };
+      void renderRemote(view).catch(() => { if (!view.closed) { release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); } });
     };
   }
   view.peer.onconnectionstatechange = () => {
@@ -272,7 +337,7 @@ async function configure(value) {
       const fail = () => {
         if (view.closed) return;
         release(value.sessionId);
-        send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId});
+        send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision));
       };
       if (view.peer.connectionState === 'disconnected') {
         if (view.naturalStarted !== undefined) return;
@@ -303,14 +368,14 @@ async function configure(value) {
         send({kind: 'ipcDisconnected', sessionId: value.sessionId, mediaRevision: view.mediaRevision});
       }
     } else if (['failed', 'disconnected', 'closed'].includes(view.peer.connectionState) && !view.recovering) {
-      release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : {kind: 'ipcFailure', sessionId: value.sessionId});
+      release(value.sessionId); send(human ? {kind: 'callFailure', sessionId: value.sessionId, releaseId: view.releaseId} : ipcFailure(value.sessionId, view.releaseId, view.mediaRevision));
     } else if (view.peer.connectionState === 'failed') {
-      release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId});
+      release(value.sessionId); send(ipcFailure(value.sessionId, view.releaseId, view.mediaRevision));
     }
   };
   await view.peer.setLocalDescription(await view.peer.createOffer());
   await gathering(view);
-  if (!closed && !view.closed) send(human ? {kind: 'callOffer', sessionId: value.sessionId, releaseId: view.releaseId, sdp: view.peer.localDescription.sdp} : {kind: 'ipcOffer', sessionId: value.sessionId, sdp: view.peer.localDescription.sdp});
+  if (!closed && !view.closed) send(human ? {kind: 'callOffer', sessionId: value.sessionId, releaseId: view.releaseId, sdp: view.peer.localDescription.sdp} : {kind: 'ipcOffer', sessionId: value.sessionId, mediaRevision: view.mediaRevision, sdp: view.peer.localDescription.sdp});
 }
 // controlTrack 分离接收播放与采集sender；实际驱动完成才回执，不把暂停输出等同于IM禁麦。
 async function controlTrack(value) {
@@ -341,7 +406,7 @@ async function controlTrack(value) {
       else source.track.enabled = false;
       source.state = value.operation === 'stop' ? 'stopped' : 'paused';
     } else {
-      if (source.track.readyState === 'ended') {
+      if (!source.track || source.track.readyState === 'ended') {
         const pending = navigator.mediaDevices.getUserMedia({video: source.kind === 'video' ? {width: 640, height: 480, frameRate: 15} : false,
           audio: source.kind === 'audio' ? (softwareFixedPcmMode() ? captureAudioOptions() : true) : false});
         view.captureRequests.add(pending); // 重发布也属于原资源组，晚到申请不能越过Stopped回执。
@@ -351,8 +416,9 @@ async function controlTrack(value) {
         const replacement = fresh.getTracks().find(track => track.kind === source.kind);
         if (!replacement) { for (const track of fresh.getTracks()) track.stop(); throw Error('missing_track'); }
         for (const track of fresh.getTracks()) if (track !== replacement) track.stop();
-        view.stream.removeTrack(source.track); source.track = replacement; view.stream.addTrack(replacement);
-        replacement.onended = () => { if (!view.closed) { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); } };
+        if (source.track) view.stream.removeTrack(source.track);
+        source.track = replacement; view.stream.addTrack(replacement);
+        replacement.onended = () => { if (!view.closed) { release(value.sessionId); send(ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); } };
       }
       source.track.enabled = true;
       await source.sender.replaceTrack(source.track);
@@ -367,7 +433,7 @@ async function qualityTrack(value) {
   const view = views.get(value.sessionId);
   const source = view && view.sources && view.sources.get(value.trackId);
   if (!view || view.closed || !view.active || view.human || view.trackBusy || !source ||
-      !source.sender || typeof value.token !== 'string' || !value.token || value.token.length > 128 ||
+      source.state === 'stopped' || !source.sender || typeof value.token !== 'string' || !value.token || value.token.length > 128 ||
       !['low', 'standard', 'high', 'audioOnly'].includes(value.profile) ||
       (view.releaseId && value.releaseId !== view.releaseId)) throw Error('invalid_quality');
   view.trackBusy = true;
@@ -603,7 +669,7 @@ async function incoming(value) {
       view.recovering = false;
       if (view.talk) {
         try { await renderRemote(view); }
-        catch { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); }
+        catch { release(value.sessionId); send(ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); }
       }
     }
     return;
@@ -617,7 +683,7 @@ async function incoming(value) {
   }
   if (value.kind === 'ipcConfigure') {
     try { await configure(value); }
-    catch (error) { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); status(`观看启动失败：${error.message}`); }
+    catch (error) { release(value.sessionId); send(ipcFailure(value.sessionId, value.releaseId, value.mediaRevision ?? 1)); status(`观看启动失败：${error.message}`); }
     return;
   }
   if (value.kind === 'ipcAnswer') {
@@ -628,7 +694,7 @@ async function incoming(value) {
       await view.peer.setRemoteDescription({type: 'answer', sdp: value.sdp});
       if (!view.closed) view.recoveryAnswer = view.mediaRevision;
     }
-    catch { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); }
+    catch { release(value.sessionId); send(ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); }
     return;
   }
   if (value.kind === 'ipcRecover') {
@@ -642,7 +708,7 @@ async function incoming(value) {
       await view.peer.setLocalDescription(await view.peer.createOffer({iceRestart: true}));
       await gathering(view);
       if (!closed && !view.closed) send({kind:'ipcOffer',sessionId:value.sessionId,mediaRevision:view.mediaRevision,sdp:view.peer.localDescription.sdp});
-    } catch { release(value.sessionId); send({kind:'ipcFailure',sessionId:value.sessionId}); }
+    } catch { release(value.sessionId); send(ipcFailure(value.sessionId, view.releaseId, view.mediaRevision)); }
     return;
   }
   throw Error('invalid_command');

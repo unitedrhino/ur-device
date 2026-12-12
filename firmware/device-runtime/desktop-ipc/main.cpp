@@ -298,8 +298,10 @@ int run(unsigned port) {
                         failed = done = true;
                 }
             } else if (request.kind == "ipcStopped") {
-                // 迟到回执只可能释放原租约，不得让新观看者失败或重建任何资源。
-                factory.report_stopped(request.session, request.token);
+                // 原浏览器租约释放成功后，再向会话核心确认同腿同代次的实际停止事实。
+                if (factory.report_stopped(request.session, request.token, request.media_revision))
+                    client.media_stopped(request.session, request.release_lease,
+                                         request.media_revision, now);
             } else if (request.kind == "callStopped") {
                 call_media.report_stopped(request.session, request.token);
             } else if (*human_enabled && request.kind == "callAccept") {
@@ -346,28 +348,35 @@ int run(unsigned port) {
                 failed = done = true;
                 break;
             } else if (request.kind == "ipcOffer") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;  // 旧驱动事实不终止新代次。
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 原Peer迟到SDP不能越过停止屏障。
                 if (!client.offer_ready(request.session, request.sdp, now, request.media_revision))
                     client.end(request.session, now);
             } else if (request.kind == "ipcConnectivity") {
+                if (client.route_switch_pending(request.session))
+                    continue;  // 切路期间原P2P连接观察不改变停止状态。
                 const auto result = factory.report_connectivity(request.session, request.token,
                                                                 request.state == "connected", now);
                 if (result != Result::Applied && result != Result::Duplicate &&
                     result != Result::Stale)
                     client.end(request.session, now);
             } else if (request.kind == "ipcConnected") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 旧P2P连通回执不能复活切换中的Peer。
                 if (!factory.report_connected(request.session, request.media_revision) ||
                     !client.media_connected(request.session, now, request.media_revision))
                     client.end(request.session, now);
             } else if (request.kind == "ipcDisconnected") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 旧P2P失联事实由平台切换事务拥有。
                 if (!client.media_disconnected(request.session, request.media_revision, now))
                     client.end(request.session, now);
             } else if (request.kind == "ipcTrackApplied") {
+                if (client.route_switch_pending(request.session))
+                    continue;  // 旧P2P轨控制完成事实已随失败/切路退休。
                 if (!client.track_applied(request.session, request.token, request.state,
                                           request.success, now))
                     client.end(request.session, now);
@@ -388,8 +397,14 @@ int run(unsigned port) {
                                   ? "ipc_local_accept_ok\n"
                                   : "ipc_local_accept_rejected\n")
                           << std::flush;
-            } else if (request.kind == "ipcEnd" || request.kind == "ipcFailure")
+            } else if (request.kind == "ipcEnd")
                 client.end(request.session, now);
+            else if (request.kind == "ipcFailure" && !client.route_switch_pending(request.session) &&
+                     client.media_revision(request.session) == request.media_revision &&
+                     factory.report_failure(request.session, request.token, request.media_revision) &&
+                     !client.media_failed(request.session, request.release_lease,
+                                          request.media_revision, request.reason, now))
+                client.end(request.session, now);  // 仅当前P2P失败报告切换意图，其他失败仍安全终止。
         }
         if (done)
             break;

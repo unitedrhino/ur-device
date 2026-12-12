@@ -406,11 +406,17 @@ bool ack_fields(const cJSON* data, VoiceEvent& event) {
                 (string_field(result, "state", event.state) &&
                  (event.state == "cancelled" || event.state == "alreadyFinished")));
     }
+    if (event.request_method == "mediaOffer") {
+        std::string selected_route;
+        return uint_field(result, "mediaRevision", event.revision) &&
+               string_field(result, "state", event.state) && event.state == "waitingPeer" &&
+               string_field(result, "route", selected_route) && selected_route == "p2p";
+    }
     if (event.request_method == "mediaState")
         return uint_field(result, "mediaRevision", event.revision) &&
                string_field(result, "state", event.state) &&
                (event.state == "connected" || event.state == "disconnected" ||
-                event.state == "failed");
+                event.state == "failed" || event.state == "stopped");
     return false;
 }
 }  // namespace

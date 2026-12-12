@@ -2,6 +2,7 @@
 #pragma once
 #include "ur/device/voice_wire.hpp"
 #include <map>
+#include <vector>
 
 namespace ur::device {
 // IPCCapability 只描述当前IPC摄像头，不借用人际通话或AI的AEC声明。
@@ -19,12 +20,19 @@ struct IPCCapability {
     bool audio_only = false;     // 仅发布麦克风音频，不声明摄像头或视频轨。
     bool p2p = false;            // 宿主具备真实P2P Peer与ICE能力，平台可只转发SDP。
 };
+// IPCIceServer 保存平台签发的单会话STUN或TURN端点，不包含供应商长期密钥。
+struct IPCIceServer {
+    std::string urls;        // stun/stuns或turn/turns地址。
+    std::string username;    // TURN临时用户名，STUN为空。
+    std::string credential;  // TURN临时凭据，STUN为空。
+};
 // IPCInvite 保留独立会话及轨身份；资源分配器另行检查过期、隐私和并发配额。
 struct IPCInvite {
     Envelope envelope;                // 已严格解析的邀请元数据。
     std::string camera_id;            // 旧摄像头身份，不用作sessionId。
     std::string source_id;            // 通用媒体源身份，音频观看使用mic。
     std::string route;                // p2p表示平台只转发SDP，空值保持中继。
+    std::vector<IPCIceServer> ice_servers;  // 仅P2P邀请可携带，用于STUN发现与TURN兜底。
     std::string video_track;          // 设备sendonly视频轨，音频-only时为空。
     std::string audio_track;          // 可选设备sendonly麦克风轨。
     std::string speaker_track;        // 对讲专用recvonly轨；非空时没有video_track，不隐式升级预览。
@@ -32,6 +40,28 @@ struct IPCInvite {
     bool needs_accept = false;        // direct不免除本地隐私及资源检查。
     std::uint64_t endpoint_epoch = 0;  // 同步协商时平台给出的公开端腿代次，不是MQTT内部连接代次。
     std::uint64_t capability_revision = 0;  // 原邀请使用的能力revision；旧邀请两个绑定字段均为0。
+    std::uint64_t media_revision = 1;  // 本地新建Peer代次，不属于sessionInvite正文。
+    std::map<std::string, std::string> track_states; // 路由更换时保留原授权轨的暂停和停止意图。
+};
+// IPCRouteSwitchNotice 按原会话和eventSeq接收一次P2P到relay的两阶段切换通知。
+struct IPCRouteSwitchNotice {
+    std::string session;                        // 原IPC会话身份。
+    std::uint64_t event_sequence = 0;           // 原信令共享水位。
+    std::string switch_id;                      // 平台生成的切换事务标识。
+    std::string stage;                          // 只允许stop和negotiate。
+    std::string previous_route;                // 必须为p2p。
+    std::string route;                          // 必须为relay。
+    std::uint64_t previous_media_revision = 0;  // 需要停止的原媒体代次。
+    std::uint64_t media_revision = 0;           // 目标relay媒体代次，严格递增1。
+    std::uint64_t expires_at = 0;               // 原切换固定Unix毫秒截止。
+};
+// IPCRouteStopFact 是端侧真实关闭原P2P Peer后的正式SIG上行事实。
+struct IPCRouteStopFact {
+    Envelope envelope;               // 原会话及停止事实请求。
+    std::string switch_id;           // 必须匹配平台开始的切换事务。
+    std::string state;               // 固定stopped。
+    std::string route;               // 固定p2p，描述已经关闭的原Peer。
+    std::uint64_t media_revision=0;  // 原媒体代次，不是relay目标代次。
 };
 // IPCTalkInvite 与观看腿分开，只有当前被邀请的独立会话才能打开双向音频。
 struct IPCTalkInvite {
@@ -121,4 +151,17 @@ WireResult ipc_capability_command(std::string token, const IPCCapability& capabi
 // decode_ipc_invite 校验用途、路由、字段及能力交集；失败清空目标且不输出原文。
 WireResult decode_ipc_invite(WireRoute route, std::string_view body,
                              const IPCCapability& capability, IPCInvite& out);
+// decode_ipc_route_switch 严格校验data与事件身份，未知字段或跳代切换均拒绝。
+WireResult decode_ipc_route_switch(WireRoute route, const Envelope& event,
+                                   IPCRouteSwitchNotice& out);
+// ipc_route_stop_command 构造实际Stopped事实，不把close请求入队当作完成。
+WireResult ipc_route_stop_command(std::string token, std::string session,
+                                  std::string switch_id, std::uint64_t media_revision,
+                                  Envelope& out);
+// ipc_media_failed_command 上报当前P2P代次异步失败，等待原会话路由切换或超时终止。
+WireResult ipc_media_failed_command(std::string token, std::string session,
+                                    std::uint64_t media_revision, std::string_view reason,
+                                    Envelope& out);
+// decode_ipc_route_stop_fact 严格解析stop阶段上行事实，不代替平台核对当前切换。
+WireResult decode_ipc_route_stop_fact(const Envelope& request, IPCRouteStopFact& out);
 }  // namespace ur::device

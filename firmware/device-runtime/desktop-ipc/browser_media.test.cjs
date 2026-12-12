@@ -31,7 +31,7 @@ function fixture(href) {
   };
   // Peer 模拟完整候选已经收集，测试不使用真实网络或长计时器。
   class Peer {
-    constructor() { this.iceGatheringState = 'complete'; this.transceivers = []; this.closed = false; peers.push(this); }
+    constructor(configuration) { this.configuration = configuration; this.iceGatheringState = 'complete'; this.transceivers = []; this.closed = false; peers.push(this); }
     addTransceiver(track, options) {
       const sender = {track, replacements: [], qualityCalls: [], parameters: {encodings: [{}]},
         getParameters() { return JSON.parse(JSON.stringify(this.parameters)); },
@@ -91,6 +91,54 @@ async function qualityReady(f) {
   f.peers[0].connectionState='connected'; f.peers[0].onconnectionstatechange();
   await f.incoming({kind:'ipcActive',sessionId:'viewer'});
 }
+
+// P2P配置必须把平台签发的STUN/TURN服务器原样交给真实Peer，不把长期密钥写死。
+test('P2P配置使用平台下发ICE服务器', async () => {
+  const f=fixture();
+  await f.incoming({kind:'ipcConfigure',sessionId:'p2p-view',audio:true,videoTrack:'',audioTrack:'audio-1',releaseId:'1',
+    iceServers:[{urls:'stun:stun.example:3478'},{urls:'turn:turn.example:3478',username:'1900000000:session',credential:'temporary'}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(f.peers[0].configuration.iceServers)),[
+    {urls:'stun:stun.example:3478'},{urls:'turn:turn.example:3478',username:'1900000000:session',credential:'temporary'}]);
+  f.stop();
+});
+
+// 本地P2P失败先释放旧轨，平台停流命令仍须确认原租约；迟到旧回调不能影响新Peer。
+test('P2P失败后停止确认及旧回调隔离', async () => {
+  const f = fixture();
+  await f.incoming({kind:'ipcConfigure',sessionId:'view',audio:true,videoTrack:'',audioTrack:'audio-1',releaseId:'1',mediaRevision:1});
+  const oldPeer = f.peers[0], oldCallback = oldPeer.onconnectionstatechange;
+  oldPeer.connectionState = 'failed'; oldCallback();
+  assert.equal(oldPeer.closed, true);
+  assert.equal(f.streams[0].getAudioTracks()[0].readyState, 'ended');
+  assert.deepEqual(f.sent.at(-1), {kind:'ipcFailure',sessionId:'view',releaseId:'1',mediaRevision:1,reason:'transportFailed'});
+  assert.equal(f.sent.filter(item => item.kind === 'ipcStopped').length, 0);
+  await f.incoming({kind:'ipcStop',sessionId:'view',releaseId:'1',mediaRevision:1});
+  assert.deepEqual(f.sent.at(-1), {kind:'ipcStopped',sessionId:'view',releaseId:'1',mediaRevision:1});
+  await f.incoming({kind:'ipcConfigure',sessionId:'view',audio:true,videoTrack:'',audioTrack:'audio-1',releaseId:'2',mediaRevision:2});
+  const newOffer = f.sent.findLast(item => item.kind === 'ipcOffer');
+  assert.equal(newOffer.mediaRevision, 2);
+  const count = f.sent.length;
+  oldCallback();
+  assert.equal(f.sent.length, count);
+  assert.equal(f.peers[1].closed, false);
+  f.stop();
+});
+
+// 中继新Peer沿用原媒体代次授权快照，暂停轨不发送，停止轨不重新申请采集。
+test('route切换配置保留原授权轨暂停和停止意图', async () => {
+  const f=fixture();
+  await f.incoming({kind:'ipcConfigure',sessionId:'relay-view',audio:true,videoTrack:'video-1',audioTrack:'audio-1',
+    mediaRevision:2,releaseId:'2',trackStates:{'video-1':'paused','audio-1':'stopped'}});
+  assert.equal(f.captures.length,1);
+  assert.equal(f.captures[0].video.width,640);
+  assert.equal(f.captures[0].audio,false);
+  assert.equal(f.peers[0].transceivers.length,2);
+  assert.equal(f.peers[0].transceivers[0].sender.track,null);
+  assert.equal(f.peers[0].transceivers[1].sender.track,null);
+  assert.equal(f.streams[0].getAudioTracks().length,0);
+  assert.equal(f.peers[0].transceivers[0].options.direction,'sendonly');
+  f.stop();
+});
 
 // 短暂媒体失联应保留原采集意图和Peer，等待C++确认后重协商；不能直接结束或重新申请驱动。
 test('预览短断网保留原资源并报告原媒体代次', async () => {
@@ -190,7 +238,7 @@ test('关闭途中完成编码调整不产生成功回执或复活轨', async ()
   const f=fixture(); await qualityReady(f); let finish;
   f.quality(() => new Promise(resolve => {finish=resolve;}));
   const pending=f.incoming({kind:'ipcQuality',sessionId:'viewer',trackId:'video-1',token:'late',profile:'high',releaseId:'1'});
-  await f.incoming({kind:'ipcStop',sessionId:'viewer',releaseId:'1'});
+  await f.incoming({kind:'ipcStop',sessionId:'viewer',releaseId:'1',mediaRevision:1});
   finish(); await pending;
   assert.equal(f.sent.filter(item=>item.kind==='ipcQualityApplied').length,0);
   assert.ok(f.streams[0].getTracks().every(track=>track.readyState==='ended')); f.stop();
@@ -407,13 +455,14 @@ test('共享人际音频实际连通与平台建立分开，挂断不停止其�
 test('共享IPC实际Stopped与旧票据隔离', async () => {
   const f = fixture();
   await f.incoming({kind: 'ipcConfigure', sessionId: 'talk', audio: true, audioTrack: 'mic-1', speakerTrack: 'speaker-1', videoTrack: '', releaseId: '1'});
-  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '9'});
+  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '9', mediaRevision: 1});
+  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '1', mediaRevision: 2});
   assert.equal(f.peers[0].closed, false);
-  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '1'});
+  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '1', mediaRevision: 1});
   assert.equal(f.streams[0].getTracks()[0].readyState, 'ended');
-  assert.deepEqual(f.sent.at(-1), {kind: 'ipcStopped', sessionId: 'talk', releaseId: '1'});
+  assert.deepEqual(f.sent.at(-1), {kind: 'ipcStopped', sessionId: 'talk', releaseId: '1', mediaRevision: 1});
   await f.incoming({kind: 'ipcConfigure', sessionId: 'next', audio: true, audioTrack: 'mic-1', speakerTrack: 'speaker-1', videoTrack: '', releaseId: '2'});
-  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '1'});
+  await f.incoming({kind: 'ipcStop', sessionId: 'talk', releaseId: '1', mediaRevision: 1});
   assert.equal(f.peers[1].closed, false);
   f.stop();
 });
@@ -427,12 +476,12 @@ test('共享IPC重发布晚到采集也属于原停止围栏', async () => {
   await f.incoming({kind: 'ipcTrack', sessionId: 'viewer', token: 'stop-track', trackId: 'video-1', operation: 'stop'});
   f.capture(() => new Promise(resolve => { finish = resolve; }));
   const publishing = f.incoming({kind: 'ipcTrack', sessionId: 'viewer', token: 'publish-track', trackId: 'video-1', operation: 'publish'});
-  const stopping = f.incoming({kind: 'ipcStop', sessionId: 'viewer', releaseId: '1'});
+  const stopping = f.incoming({kind: 'ipcStop', sessionId: 'viewer', releaseId: '1', mediaRevision: 1});
   assert.equal(f.sent.filter(item => item.kind === 'ipcStopped').length, 0);
   const fresh = f.stream(false); finish(fresh);
   await publishing; await stopping;
   assert.equal(fresh.getTracks()[0].readyState, 'ended');
-  assert.deepEqual(f.sent.at(-1), {kind: 'ipcStopped', sessionId: 'viewer', releaseId: '1'});
+  assert.deepEqual(f.sent.at(-1), {kind: 'ipcStopped', sessionId: 'viewer', releaseId: '1', mediaRevision: 1});
   assert.equal(f.sent.filter(item => item.token === 'publish-track' && item.success).length, 0);
   f.stop();
 });
@@ -558,13 +607,24 @@ test('等待采集期间关闭，晚到资源不得复活', async () => {
   assert.equal(f.peers.length, 0); assert.equal(f.sent.length, 0);
 });
 
+// 配置在采集前被拒绝时无资源；失败和Stopped仍绑定同一租约与媒体代次。
+test('IPC失败回执绑定租约代次且无资源停止可确认', async () => {
+  const f=fixture();
+  await f.incoming({kind:'ipcConfigure',sessionId:'invalid-view',audio:false,videoTrack:'',audioTrack:'',releaseId:'9',mediaRevision:2});
+  assert.deepEqual(f.sent.at(-1),{kind:'ipcFailure',sessionId:'invalid-view',releaseId:'9',mediaRevision:2,reason:'transportFailed'});
+  assert.equal(f.captures.length,0);
+  await f.incoming({kind:'ipcStop',sessionId:'invalid-view',releaseId:'9',mediaRevision:2});
+  assert.deepEqual(f.sent.at(-1),{kind:'ipcStopped',sessionId:'invalid-view',releaseId:'9',mediaRevision:2});
+  f.stop();
+});
+
 // 不支持H264应停流并明确报告失败，不静默切换其它视频格式。
 test('缺少H264拒绝且真实停止部分采集', async () => {
   const f = fixture(); f.h264(false);
-  await f.incoming({kind: 'ipcConfigure', sessionId: 'a', audio: false, videoTrack: 'video-1'});
+  await f.incoming({kind: 'ipcConfigure', sessionId: 'a', audio: false, videoTrack: 'video-1', releaseId: '1'});
   assert.equal(f.streams[0].getTracks()[0].stops, 1);
   assert.equal(f.peers[0].closed, true);
-  assert.deepEqual(f.sent, [{kind: 'ipcFailure', sessionId: 'a'}]);
+  assert.deepEqual(f.sent, [{kind: 'ipcFailure', sessionId: 'a', releaseId: '1', mediaRevision: 1, reason: 'transportFailed'}]);
 });
 
 // 监听音频仅在明确授权时发布；桥故障立即关闭所有真实轨。
@@ -631,13 +691,13 @@ test('独立对讲音频方向、建立前不播放及精确清理', async () =>
 test('对讲不隐式开视频、双输出与非法轨计划拒绝且不采集', async () => {
   for (const fields of [{videoTrack: 'video-1'}, {audio: false}, {audioTrack: 'speaker-1'}, {speakerTrack: 'bad\n'}]) {
     const f = fixture();
-    await f.incoming({kind: 'ipcConfigure', sessionId: 'talk', audio: true, videoTrack: '', audioTrack: 'mic-1', speakerTrack: 'speaker-1', ...fields});
+    await f.incoming({kind: 'ipcConfigure', sessionId: 'talk', audio: true, videoTrack: '', audioTrack: 'mic-1', speakerTrack: 'speaker-1', releaseId: '1', ...fields});
     assert.equal(f.captures.length, 0);
-    assert.deepEqual(f.sent, [{kind: 'ipcFailure', sessionId: 'talk'}]);
+    assert.deepEqual(f.sent, [{kind: 'ipcFailure', sessionId: 'talk', releaseId: '1', mediaRevision: 1, reason: 'transportFailed'}]);
   }
   const f = fixture();
-  for (const sessionId of ['first', 'second'])
-    await f.incoming({kind: 'ipcConfigure', sessionId, audio: true, videoTrack: '', audioTrack: 'mic-1', speakerTrack: 'speaker-1'});
+  for (const [sessionId, releaseId] of [['first', '1'], ['second', '2']])
+    await f.incoming({kind: 'ipcConfigure', sessionId, audio: true, videoTrack: '', audioTrack: 'mic-1', speakerTrack: 'speaker-1', releaseId});
   assert.equal(f.streams.length, 1); assert.equal(f.peers[0].closed, false);
   assert.equal(f.sent.at(-1).kind, 'ipcFailure');
   f.stop();

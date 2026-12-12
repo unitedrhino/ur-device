@@ -28,6 +28,12 @@ public:
     // apply_quality
     // 只接纳异步质量命令；必须以quality_applied回调真实结果，未适配默认拒绝。
     virtual bool apply_quality(const IPCQualityCommand&) { return false; }
+    // stop_lease 返回绑定当前媒体实例的本地资源票据；未适配端口返回0并拒绝切路。
+    virtual std::uint64_t stop_lease() const { return 0; }
+    // media_revision 返回该资源实际代次；未适配端口返回0并拒绝切路。
+    virtual std::uint64_t media_revision() const { return 0; }
+    // stop_confirmed 仅当相同票据和代次的实际停止已完成时返回true。
+    virtual bool stop_confirmed(std::uint64_t, std::uint64_t) const { return false; }
     // close 只释放当前观看者的Peer和源引用，不能停止其它观看者。
     virtual void close() = 0;
 };
@@ -48,6 +54,7 @@ enum class IPCPhase {
     WaitingEstablished,
     Active,
     Recovering,
+    Stopping,
     Ending,
     Ended
 };
@@ -73,6 +80,14 @@ public:
     // 只恢复已建立预览的媒体；保持原控制鉴权代次与采集暂停／停止意图。 revision
     // 必须来自当前驱动，首次失联起15秒硬截止，不因重复事件或重试刷新。
     bool media_disconnected(std::string_view session, std::uint64_t revision, std::uint64_t now);
+    // request_media_stop 关闭原P2P媒体并进入停止屏障；未提供精确本地租约的端口拒绝切换。
+    bool request_media_stop(std::string_view session, std::uint64_t revision, std::uint64_t now);
+    // media_stopped 只接受宿主已验证的原session、资源租约和媒体代次停止事实。
+    bool media_stopped(std::string_view session, std::uint64_t lease, std::uint64_t revision,
+                       std::uint64_t now);
+    // media_failed 按当前P2P租约与代次上报异步失败；未获切换通知时限时结束原会话。
+    bool media_failed(std::string_view session, std::uint64_t lease, std::uint64_t revision,
+                      std::string_view reason, std::uint64_t now);
     // track_applied
     // 仅接当前命令驱动事实；state必须匹配请求目标，失败释放本观看或对讲腿。
     bool track_applied(std::string_view session, std::string_view token, std::string_view state,
@@ -86,6 +101,8 @@ public:
     std::optional<IPCPhase> phase(std::string_view session) const;
     // media_revision 返回本腿当前受理代次；未知腿不投影成首次协商。
     std::optional<std::uint64_t> media_revision(std::string_view session) const;
+    // route_switch_pending 隔离已收到切换事务的旧Peer回调及本地命令。
+    bool route_switch_pending(std::string_view session) const;
     std::size_t live_sessions() const;
     // participants 返回已声明且平台已建立的原对讲腿展示；空指针不是完整空名册。
     const std::vector<RosterParticipant>* participants(std::string_view session) const;
@@ -113,6 +130,8 @@ private:
         IPCPhase phase = IPCPhase::Invited;   // 明确的生命周期阶段。
         std::string pending_method;           // 当前在途业务方法。
         std::string pending_token;            // 必须严格关联的应答token。
+        std::string p2p_offer_token;          // 等待对端期间保留原设备offer关联，不能被同代其他答复替代。
+        std::string p2p_answer_sdp;          // 已安装的原answer，用于相同结果重投去重，不记录日志。
         std::uint64_t changed_at = 0;         // 阶段截止依据，不因重投刷新。
         std::uint64_t event_sequence = 0;     // 本会话信令水位。
         bool media_acked = false;             // 连通报告已获受理。
@@ -120,6 +139,24 @@ private:
         std::uint64_t media_revision = 1;     // 本端已受理的媒体代次，旧驱动事实不可越代次。
         bool recovering = false;              // 与业务建立状态独立，不重建会话或输入段。
         std::uint64_t recovery_started = 0;   // 首次单调失联时刻，全部恢复阶段共用15秒截止。
+        std::uint64_t stop_lease = 0;         // 原本地媒体资源唯一租约，只有它能解除停止屏障。
+        std::uint64_t stop_revision = 0;      // 请求关闭时固定的媒体代次，迟到代次不予确认。
+        bool stop_confirmed = false;           // 由宿主实际Stopped回执推进，ACK和close入队不推进。
+        std::string media_failure_token;       // 原P2P媒体失败报告token，ACK与切换通知竞速时保持关联。
+        std::string media_failure_reason;      // 固定失败原因，不保存任意浏览器错误正文。
+        std::uint64_t media_failure_deadline = 0; // 平台未发切换时的固定单调截止。
+        bool media_failure_pending = false;    // 原失败上报在途。
+        bool media_failure_acked = false;      // 失败已获平台确认，仍限时等待原switchId。
+        std::string route_switch_id;           // 当前唯一平台切换事务，终态前不得改绑。
+        std::uint64_t route_switch_revision = 0; // 固定旧P2P代次与目标relay代次的前半段。
+        std::uint64_t route_switch_target_revision = 0; // 只能是旧代次加一。
+        std::uint64_t route_switch_expires_at = 0; // 原切换绝对截止，不随重投延长。
+        std::string route_stop_token;           // 原Stopped事实上行token，重试不得换值。
+        bool route_stop_notice = false;         // 已消费原stop阶段通知。
+        bool route_negotiate_notice = false;    // 已消费negotiate阶段；提前到达时仅暂存。
+        bool route_stop_fact_sent = false;      // 原媒体实际停止后上报，不等同ACK。
+        bool route_stop_fact_acked = false;     // 原Stopped事实获平台确认，允许挂接新Peer。
+        bool route_switch_completed = false;    // 同一switchId已切换，重放不可再分配。
         ParticipantRoster roster;             // 只读成员事实，不分配轨、不决定IM话权。
         std::uint64_t roster_sequence = 0;    // 仅有效名册推进，不借用其他信令水位。
         std::string sync_token, sync_body,
@@ -149,6 +186,10 @@ private:
         std::uint64_t update_started = 0;  // 十秒受理截止，超时放弃不猜测平台修订。
     };
     bool send(View& view, Envelope command, std::uint64_t now);
+    // begin_route_relay 仅在原switchId的实际停流和Stopped ACK都完成后分配同会话中继Peer。
+    bool begin_route_relay(View& view, std::uint64_t now);
+    // handle_route_switch 校验乱序stop/negotiate事件并保持原会话的单一切换事务。
+    bool handle_route_switch(View& view, const IPCRouteSwitchNotice& notice, std::uint64_t now);
     void finish(View& view, std::uint64_t now);
     // publish_track_state
     // 在驱动实际完成或质量截止后报告原计划，不冒充媒体已经应用。
