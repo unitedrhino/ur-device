@@ -577,6 +577,18 @@ test('显式监听音频与桥关闭释放', async () => {
   assert.ok(f.streams[0].getTracks().every(track => track.stops === 1));
 });
 
+test('音频-only观看不申请摄像头并只发布一条Opus轨', async () => {
+  const f = fixture();
+  await f.incoming({kind: 'ipcConfigure', sessionId: 'audio-only', audio: true, videoTrack: '', audioTrack: 'audio-1'});
+  assert.equal(f.captures[0].video, false);
+  assert.equal(f.streams[0].getVideoTracks().length, 0);
+  assert.equal(f.streams[0].getAudioTracks().length, 1);
+  assert.equal(f.peers[0].transceivers.length, 1);
+  assert.equal(f.peers[0].transceivers[0].options.direction, 'sendonly');
+  f.stop();
+  assert.equal(f.streams[0].getAudioTracks()[0].readyState, 'ended');
+});
+
 // 重投邀请不能生成重复确认按钮；没有开始媒体的邀请也需要终态清理。
 test('邀请去重与尚未采集时的终态', async () => {
   const f = fixture();

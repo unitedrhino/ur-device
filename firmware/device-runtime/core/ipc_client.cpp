@@ -298,7 +298,7 @@ bool IPCClient::offer_ready(std::string_view session, std::string_view sdp, std:
         return false;
     Envelope command;
     if (media_offer_command(instance_ + "-" + std::to_string(++serial_), std::string(session), sdp,
-                            view.media_revision, command) != WireResult::Ok ||
+                            view.media_revision, command, view.invite.route) != WireResult::Ok ||
         !send(view, std::move(command), now))
         return false;
     view.phase = IPCPhase::Connecting;
@@ -319,7 +319,7 @@ bool IPCClient::media_connected(std::string_view session, std::uint64_t now,
     Envelope command;
     if (voice_control(instance_ + "-" + std::to_string(++serial_), std::string(session),
                       "mediaState", "connected", view.media_revision, command, 0,
-                      VoiceTransport::WebRTC) != WireResult::Ok ||
+                      VoiceTransport::WebRTC, view.invite.route) != WireResult::Ok ||
         !send(view, std::move(command), now))
         return false;
     view.phase = IPCPhase::WaitingEstablished;
@@ -717,6 +717,23 @@ bool IPCClient::receive(std::string_view topic, std::string_view body, std::uint
         if (view.media_acked)
             view.phase = IPCPhase::Active;
         return true;
+    }
+    if (message.method == "requestAck" && message.code && *message.code == 200 &&
+        view.invite.route == "p2p" && view.pending_method == "mediaOffer" &&
+        event.request_method == "mediaOffer" && event.state == "waitingPeer" &&
+        event.revision == view.media_revision) {
+        if (!requests_.acknowledge({message.token, message.session, "mediaOffer", *message.code, up_}, now))
+            return false;
+        view.pending_token.clear();
+        view.pending_method.clear();
+        return true; // 等待对端SDP，不把空answer当作媒体失败。
+    }
+    if (message.method == "mediaAnswer" && message.code && *message.code == 200 &&
+        view.invite.route == "p2p" && view.phase == IPCPhase::Connecting &&
+        view.pending_token.empty()) {
+        if (event.revision != view.media_revision || !view.media || !view.media->apply_answer(event.answer_sdp))
+            return false;
+        return true; // 对端offer后由平台补发的answer，不依赖已在途token。
     }
     const std::string method = message.method == "mediaAnswer"    ? "mediaOffer"
                                : message.method == "sessionEnded" ? "sessionEnd"

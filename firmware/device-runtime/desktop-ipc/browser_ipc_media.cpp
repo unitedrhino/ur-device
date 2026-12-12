@@ -158,11 +158,12 @@ public:
     // begin 只允许一次绑定，预算和重复会话检查先于浏览器采集。
     bool begin(const IPCInvite& invite) override {
         const bool talk = !invite.speaker_track.empty();
-        // 最小完整轨计划：对讲两条不同音轨且无视频，观看至少有视频；旧工厂拒绝对讲。
+        // 最小完整轨计划：对讲两条不同音轨且无视频，观看可视频-only、音频-only或组合。
         if (talk ? (!shared_->conference_talk || !invite.video_track.empty() ||
                     !track_id(invite.audio_track) || !track_id(invite.speaker_track) ||
                     invite.audio_track == invite.speaker_track)
-                 : (!track_id(invite.video_track) ||
+                 : ((invite.video_track.empty() && invite.audio_track.empty()) ||
+                    (!invite.video_track.empty() && !track_id(invite.video_track)) ||
                     (!invite.audio_track.empty() && !track_id(invite.audio_track))))
             return false;
         if (shared_->failed || state_->begun || state_->closed || !id(invite.envelope.session) ||

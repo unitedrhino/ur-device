@@ -180,19 +180,21 @@ async function configure(value) {
       (value.audio && !validTrack(value.audioTrack)) ||
       (human && (!validTrack(value.speakerTrack) || !value.audio || !value.releaseId || !validTrack(value.cameraId) || [...views.values()].some(view => view.human))) ||
       (talk ? (!validTrack(value.speakerTrack) || !value.audio || value.videoTrack !== '' || value.audioTrack === value.speakerTrack || [...views.values()].some(view => view.talk))
-            : !validTrack(value.videoTrack))) throw Error('invalid_peer');
+            : ((!value.videoTrack && !value.audioTrack) ||
+               (value.videoTrack && !validTrack(value.videoTrack)) ||
+               (value.audioTrack && !validTrack(value.audioTrack))))) throw Error('invalid_peer');
   const view = viewItem(value.sessionId, talk, human);
   view.releaseId = value.releaseId; // 仅原C++租约，不从控制消息改绑。
   view.mediaRevision = 1; view.recovering = false; // 原端首次代次，重协商不改变采集意图。
   view.speakerTrack = talk || human ? value.speakerTrack : ''; // 原邀请绑定，不从轨控制临时扩权。
-  view.capturePending = navigator.mediaDevices.getUserMedia({video: talk ? false : {width: 640, height: 480, frameRate: 15},
+  view.capturePending = navigator.mediaDevices.getUserMedia({video: talk || !value.videoTrack ? false : {width: 640, height: 480, frameRate: 15},
     audio: value.audio ? captureAudioOptions() : false});
   view.captureRequests.add(view.capturePending);
   void view.capturePending.then(() => view.captureRequests.delete(view.capturePending), () => view.captureRequests.delete(view.capturePending));
   const stream = await view.capturePending;
   if (closed || view.closed) { for (const track of stream.getTracks()) track.stop(); return; }
-  view.stream = stream; view.video.srcObject = talk ? null : stream;
-  if (stream.getVideoTracks().length !== (talk ? 0 : 1) || stream.getAudioTracks().length !== (value.audio ? 1 : 0)) throw Error('unexpected_capture');
+  view.stream = stream; view.video.srcObject = talk || !value.videoTrack ? null : stream;
+  if (stream.getVideoTracks().length !== (talk || !value.videoTrack ? 0 : 1) || stream.getAudioTracks().length !== (value.audio ? 1 : 0)) throw Error('unexpected_capture');
   view.sources = new Map(); // 邀请轨到真实sender，不能从控制命令临时扩大采集权限。
   view.peer = new RTCPeerConnection({iceServers: []});
   for (const track of stream.getTracks()) {
@@ -615,7 +617,7 @@ async function incoming(value) {
   }
   if (value.kind === 'ipcConfigure') {
     try { await configure(value); }
-    catch { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); }
+    catch (error) { release(value.sessionId); send({kind: 'ipcFailure', sessionId: value.sessionId}); status(`观看启动失败：${error.message}`); }
     return;
   }
   if (value.kind === 'ipcAnswer') {

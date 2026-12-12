@@ -334,7 +334,7 @@ if(BUILD_TESTING)
   target_sources(device_core_tests PRIVATE tests/shared_handoff_focus_test.cpp)
   # 单设备共享连接与物理输入占用独立于逻辑会话，不借用输出焦点来授予采集权限。
   target_sources(device_core_tests PRIVATE tests/capture_gate_test.cpp tests/human_call_shared_test.cpp)
-  target_sources(device_core_tests PRIVATE tests/ipc_client_test.cpp)
+  target_sources(device_core_tests PRIVATE tests/ipc_client_test.cpp tests/ipc_audio_wire_test.cpp)
   target_sources(device_core_tests PRIVATE tests/participant_roster_test.cpp)
   target_sources(device_core_tests PRIVATE tests/ipc_snapshot_wire_test.cpp)
   target_sources(device_core_tests PRIVATE tests/playback_wire_test.cpp)

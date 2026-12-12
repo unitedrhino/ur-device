@@ -22,9 +22,10 @@ bool valid_id(const std::string& value) {
 }
 // valid_capability 限定当前摄像头发布预算，不从平台请求扩大能力。
 bool valid_capability(const IPCCapability& capability) {
-    return valid_id(capability.camera_id) && capability.revision > 0 &&
-           capability.revision <= 9007199254740991ULL && capability.max_publishers >= 1 &&
-           capability.max_publishers <= 4 &&
+    return (capability.audio_only ? capability.microphone && capability.camera_id.empty()
+                                  : valid_id(capability.camera_id)) &&
+           capability.revision > 0 && capability.revision <= 9007199254740991ULL &&
+           capability.max_publishers >= 1 && capability.max_publishers <= 4 &&
            (!capability.participant_roster || capability.conference_talk ||
             capability.human_call) &&
            (!capability.participant_roster_sync ||
@@ -133,13 +134,7 @@ WireResult ipc_capability_command(std::string token, const IPCCapability& capabi
     auto* purposes = cJSON_AddArrayToObject(root.get(), "purposes");
     auto* transports = cJSON_AddArrayToObject(root.get(), "transports");
     auto* features = cJSON_AddArrayToObject(root.get(), "features");
-    auto* cameras = cJSON_AddArrayToObject(root.get(), "cameras");
-    auto* camera = cameras ? cJSON_CreateObject() : nullptr;
-    if (camera && !cJSON_AddItemToArray(cameras, camera)) {
-        cJSON_Delete(camera);
-        camera = nullptr;
-    }
-    if (!purposes || !transports || !features || !camera ||
+    if (!purposes || !transports || !features ||
         !cJSON_AddNumberToObject(root.get(), "revision",
                                  static_cast<double>(capability.revision)) ||
         !cJSON_AddItemToArray(purposes, cJSON_CreateString("ipcLiveView")) ||
@@ -148,20 +143,31 @@ WireResult ipc_capability_command(std::string token, const IPCCapability& capabi
         (capability.human_call &&
          !cJSON_AddItemToArray(purposes, cJSON_CreateString("humanCall"))) ||
         !cJSON_AddItemToArray(transports, cJSON_CreateString("webrtc")) ||
-        !cJSON_AddItemToArray(features, cJSON_CreateString("video")) ||
+        (!capability.audio_only &&
+         !cJSON_AddItemToArray(features, cJSON_CreateString("video"))) ||
         (capability.receive_video &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("videoReceive"))) ||
         (capability.participant_roster &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("participantRoster"))) ||
         (capability.participant_roster_sync &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("participantRosterSync"))) ||
-        !cJSON_AddStringToObject(camera, "cameraId", capability.camera_id.c_str()) ||
-        !cJSON_AddNumberToObject(camera, "maxPublishers", capability.max_publishers))
+        (capability.p2p && !cJSON_AddItemToArray(features, cJSON_CreateString("p2p"))))
         return WireResult::Invalid;
-    auto* codecs = cJSON_AddArrayToObject(camera, "codecs");
-    if (!codecs || !cJSON_AddItemToArray(codecs, cJSON_CreateString("H264")) ||
-        (capability.local_accept &&
-         !cJSON_AddItemToArray(features, cJSON_CreateString("localAccept"))))
+    if (!capability.audio_only) {
+        auto* cameras = cJSON_AddArrayToObject(root.get(), "cameras");
+        auto* camera = cameras ? cJSON_CreateObject() : nullptr;
+        if (camera && !cJSON_AddItemToArray(cameras, camera)) {
+            cJSON_Delete(camera);
+            camera = nullptr;
+        }
+        auto* codecs = camera ? cJSON_AddArrayToObject(camera, "codecs") : nullptr;
+        if (!camera || !codecs || !cJSON_AddItemToArray(codecs, cJSON_CreateString("H264")) ||
+            !cJSON_AddStringToObject(camera, "cameraId", capability.camera_id.c_str()) ||
+            !cJSON_AddNumberToObject(camera, "maxPublishers", capability.max_publishers))
+            return WireResult::Invalid;
+    }
+    if (capability.local_accept &&
+        !cJSON_AddItemToArray(features, cJSON_CreateString("localAccept")))
         return WireResult::Invalid;
     if (capability.microphone) {
         auto* audio = cJSON_AddObjectToObject(root.get(), "audio");
@@ -202,13 +208,37 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
     Json root(ur::device::parse_json(envelope.payload.c_str()), cJSON_Delete);
     std::string purpose, admission, transport;
     if (!keys(root.get(),
-              {"purpose", "admission", "cameraId", "transport", "expiresAt", "tracks"}) ||
+              {"purpose", "admission", "cameraId", "sourceId", "transport", "route", "expiresAt", "tracks"}) ||
         !text(root.get(), "purpose", purpose) || purpose != "ipcLiveView" ||
         !text(root.get(), "admission", admission) ||
         (admission != "direct" && admission != "accept") ||
-        !text(root.get(), "cameraId", invite.camera_id) ||
-        invite.camera_id != capability.camera_id || !text(root.get(), "transport", transport) ||
-        transport != "webrtc" || (admission == "accept" && !capability.local_accept))
+        !text(root.get(), "transport", transport) || transport != "webrtc" ||
+        (admission == "accept" && !capability.local_accept))
+        return WireResult::Invalid;
+    const auto* route_item = cJSON_GetObjectItemCaseSensitive(root.get(), "route");
+    if (route_item) {
+        if (!cJSON_IsString(route_item) || !text(root.get(), "route", invite.route) ||
+            (invite.route != "relay" && invite.route != "p2p") ||
+            (invite.route == "p2p" && !capability.p2p))
+            return WireResult::Invalid;
+    }
+    const auto* camera_item = cJSON_GetObjectItemCaseSensitive(root.get(), "cameraId");
+    const auto* source_item = cJSON_GetObjectItemCaseSensitive(root.get(), "sourceId");
+    if ((camera_item == nullptr) == (source_item == nullptr))
+        return WireResult::Invalid;
+    std::string selected_source;
+    if (camera_item) {
+        if (!cJSON_IsString(camera_item) || !text(root.get(), "cameraId", invite.camera_id) ||
+            invite.camera_id != capability.camera_id)
+            return WireResult::Invalid;
+        selected_source = invite.camera_id;
+    } else {
+        if (!cJSON_IsString(source_item) || !text(root.get(), "sourceId", invite.source_id))
+            return WireResult::Invalid;
+        selected_source = invite.source_id;
+    }
+    if (capability.audio_only ? selected_source != "mic"
+                              : selected_source != capability.camera_id)
         return WireResult::Invalid;
     const auto* expiry = cJSON_GetObjectItemCaseSensitive(root.get(), "expiresAt");
     const auto* tracks = cJSON_GetObjectItemCaseSensitive(root.get(), "tracks");
@@ -228,7 +258,7 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
             direction != "sendonly" || state != "requested" || id == invite.video_track ||
             id == invite.audio_track)
             return WireResult::Invalid;
-        if (kind == "video" && source == invite.camera_id && codec == "H264" &&
+        if (kind == "video" && source == selected_source && codec == "H264" &&
             invite.video_track.empty())
             invite.video_track = id;
         else if (kind == "audio" && source == "mic" && codec == "opus" && capability.microphone &&
@@ -237,7 +267,8 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
         else
             return WireResult::Invalid;
     }
-    if (invite.video_track.empty())
+    if (capability.audio_only ? (!invite.video_track.empty() || invite.audio_track.empty())
+                              : invite.video_track.empty())
         return WireResult::Invalid;
     out = std::move(invite);
     return WireResult::Ok;

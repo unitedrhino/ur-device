@@ -16,12 +16,16 @@ struct IPCCapability {
     bool participant_roster = false;  // 宿主实际支持只读名册投影才声明；默认关闭，不授予媒体或MAC。
     bool participant_roster_sync = false;  // 完整原子快照消费能力，依赖增量名册与对讲，默认关闭。
     bool receive_video = false;  // 人际通话独立视频接收能力，不因摄像头发布自动声明。
+    bool audio_only = false;     // 仅发布麦克风音频，不声明摄像头或视频轨。
+    bool p2p = false;            // 宿主具备真实P2P Peer与ICE能力，平台可只转发SDP。
 };
 // IPCInvite 保留独立会话及轨身份；资源分配器另行检查过期、隐私和并发配额。
 struct IPCInvite {
     Envelope envelope;                // 已严格解析的邀请元数据。
-    std::string camera_id;            // 摄像头身份，不用作sessionId。
-    std::string video_track;          // 设备sendonly视频轨。
+    std::string camera_id;            // 旧摄像头身份，不用作sessionId。
+    std::string source_id;            // 通用媒体源身份，音频观看使用mic。
+    std::string route;                // p2p表示平台只转发SDP，空值保持中继。
+    std::string video_track;          // 设备sendonly视频轨，音频-only时为空。
     std::string audio_track;          // 可选设备sendonly麦克风轨。
     std::string speaker_track;        // 对讲专用recvonly轨；非空时没有video_track，不隐式升级预览。
     std::uint64_t expires_at_ms = 0;  // 平台邀请截止的Unix毫秒。
