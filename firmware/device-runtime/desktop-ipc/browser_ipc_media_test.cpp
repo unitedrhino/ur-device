@@ -53,7 +53,7 @@ TEST(BrowserIPCMedia, QualityRequiresConnectedOriginalSender) {
     ASSERT_TRUE(factory.take_command());
     ASSERT_TRUE(factory.report_connected("leg"));
     ASSERT_TRUE(peer->apply_quality(quality));
-    ASSERT_EQ(factory.take_command(), R"({"kind":"ipcQuality","sessionId":"leg","token":"original","trackId":"video-1","profile":"low"})");
+    ASSERT_EQ(factory.take_command(), R"({"kind":"ipcQuality","sessionId":"leg","token":"original","trackId":"video-1","profile":"low","releaseId":"1"})");
     EXPECT_FALSE(factory.take_command());
     auto invalid = quality;
     invalid.track = "other-track";
@@ -393,6 +393,22 @@ TEST(BrowserIPCMedia, StrictBrowserMessages) {
     IPCBrowserRequest request;
     EXPECT_TRUE(decode_ipc_browser(R"({"kind":"ready"})", request));
     EXPECT_TRUE(decode_ipc_browser(
+        R"({"kind":"ipcStopped","sessionId":"view","releaseId":"7","mediaRevision":2})", request));
+    EXPECT_EQ(request.release_lease, 7U);
+    EXPECT_EQ(request.media_revision, 2U);
+    ASSERT_TRUE(decode_ipc_browser(
+        R"({"kind":"ipcFailure","sessionId":"view","releaseId":"7","mediaRevision":2,"reason":"transportFailed"})", request));
+    EXPECT_EQ(request.release_lease, 7U);
+    EXPECT_EQ(request.media_revision, 2U);
+    for (const auto* invalid : {
+             R"({"kind":"ipcStopped","sessionId":"view","releaseId":"7"})",
+             R"({"kind":"ipcFailure","sessionId":"view"})",
+             R"({"kind":"ipcFailure","sessionId":"view","releaseId":"7","mediaRevision":2})",
+             R"({"kind":"ipcFailure","sessionId":"view","releaseId":"7","mediaRevision":2,"reason":"arbitrary"})",
+             R"({"kind":"ipcStopped","sessionId":"view","releaseId":"7","mediaRevision":1.5})",
+             R"({"kind":"ipcStopped","sessionId":"view","releaseId":"7","mediaRevision":2,"extra":true})"})
+        EXPECT_FALSE(decode_ipc_browser(invalid, request));
+    EXPECT_TRUE(decode_ipc_browser(
         R"({"kind":"ipcOffer","sessionId":"view","sdp":"v=0\r\nanswer"})", request));
     EXPECT_EQ(request.session, "view");
     for (const auto* body :
@@ -442,12 +458,12 @@ TEST(BrowserIPCMedia, RecoveryDoesNotConfigureOrAcceptOldConnectedCallback) {
     ASSERT_FALSE(peer->begin_recovery(3));
     ASSERT_TRUE(peer->begin_recovery(2));
     ASSERT_EQ(factory.take_command(),
-              R"({"kind":"ipcRecover","sessionId":"view","mediaRevision":2})");
+              R"({"kind":"ipcRecover","sessionId":"view","releaseId":"1","mediaRevision":2})");
     EXPECT_FALSE(factory.report_connected("view", 1));
     EXPECT_FALSE(factory.report_connected("view", 2));
     ASSERT_TRUE(peer->apply_answer("v=0\r\nnew"));
     ASSERT_EQ(factory.take_command(),
-              R"({"kind":"ipcAnswer","sessionId":"view","sdp":"v=0\r\nnew","mediaRevision":2})");
+              R"({"kind":"ipcAnswer","sessionId":"view","sdp":"v=0\r\nnew","releaseId":"1","mediaRevision":2})");
     EXPECT_FALSE(factory.report_connected("view", 1));
     EXPECT_TRUE(factory.report_connected("view", 2));
     peer->close();
@@ -497,6 +513,87 @@ TEST(BrowserIPCMedia, ExplicitTalkDriverAndAudioOnlyInvitation) {
     EXPECT_EQ(ipc_browser_invite("talk", true),
               R"({"kind":"ipcInvite","sessionId":"talk","talk":true})");
     EXPECT_TRUE(ipc_browser_invite("", true).empty());
+}
+
+// 实际停止屏障绑定原session、媒体代次和唯一本地租约；旧或重复回执不能解锁同名后续Peer。
+TEST(BrowserIPCMedia, StopConfirmationFencesSessionLeaseAndMediaRevision) {
+    CaptureGate gate(2);
+    BrowserIPCMediaFactory factory(false, &gate);
+    auto invite = invitation("same-session");
+    invite.route = "p2p";
+    auto first = factory.create();
+    ASSERT_TRUE(first->begin(invite));
+    const auto configure = factory.take_command();
+    ASSERT_TRUE(configure);
+    EXPECT_NE(configure->find(R"("mediaRevision":1)"), std::string::npos);
+    const auto release = configure->substr(configure->find(R"("releaseId":")") + 13);
+    const auto release_id = release.substr(0, release.find('"'));
+    ASSERT_FALSE(release_id.empty());
+    EXPECT_FALSE(factory.report_stopped("same-session", release_id, 1));
+    first->close();
+    const auto stop = factory.take_command();
+    ASSERT_TRUE(stop);
+    EXPECT_NE(stop->find(R"("kind":"ipcStop")"), std::string::npos);
+    EXPECT_NE(stop->find(R"("mediaRevision":1)"), std::string::npos);
+    EXPECT_FALSE(factory.report_stopped("other-session", release_id, 1));
+    EXPECT_FALSE(factory.report_stopped("same-session", release_id, 2));
+    EXPECT_FALSE(factory.report_stopped("same-session", "999", 1));
+    auto blocked = factory.create();
+    EXPECT_FALSE(blocked->begin(invite));
+    EXPECT_FALSE(factory.take_command());
+
+    ASSERT_TRUE(factory.report_stopped("same-session", release_id, 1));
+    EXPECT_FALSE(factory.report_stopped("same-session", release_id, 1));
+    auto replacement = factory.create();
+    ASSERT_TRUE(replacement->begin(invite));
+    const auto next = factory.take_command();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->find(R"("releaseId":")" + release_id + "\""), std::string::npos);
+    const auto next_release = next->substr(next->find(R"("releaseId":")") + 13);
+    const auto next_release_id = next_release.substr(0, next_release.find('"'));
+    ASSERT_FALSE(next_release_id.empty());
+    EXPECT_FALSE(factory.report_failure("same-session", release_id, 1));
+    EXPECT_TRUE(factory.report_failure("same-session", next_release_id, 1));
+    EXPECT_FALSE(factory.report_stopped("same-session", release_id, 1));
+    EXPECT_FALSE(factory.report_stopped("same-session", release_id, 2));
+    replacement->close();
+}
+
+// P2P邀请的ICE服务器必须完整进入网页配置，TURN临时凭据不能遗漏或替换。
+TEST(BrowserIPCMedia, P2PConfigureIncludesSessionICEServers) {
+    BrowserIPCMediaFactory factory(false);
+    auto peer = factory.create();
+    auto invite = invitation("p2p-ice");
+    invite.video_track.clear();
+    invite.audio_track = "audio-1";
+    invite.route = "p2p";
+    invite.ice_servers = {{"stun:stun.example:3478", "", ""},
+                          {"turn:turn.example:3478", "1900000000:session", "temporary"}};
+    ASSERT_TRUE(peer->begin(invite));
+    const auto configure = factory.take_command();
+    ASSERT_TRUE(configure);
+    EXPECT_NE(configure->find(R"("iceServers":[{"urls":"stun:stun.example:3478"},{"urls":"turn:turn.example:3478","username":"1900000000:session","credential":"temporary"}])"), std::string::npos);
+    peer->close();
+}
+
+// 旧对讲Peer析构不能绕过实际停止回执，否则可能与新对讲同时占用扬声器。
+TEST(BrowserIPCMedia, TalkBudgetSurvivesPeerDestructionUntilActualStop) {
+    BrowserIPCMediaFactory factory(true);
+    auto old = factory.create();
+    auto first = invitation("talk-old");
+    first.video_track.clear();
+    first.audio_track = "mic-1";
+    first.speaker_track = "speaker-1";
+    ASSERT_TRUE(old->begin(first));
+    ASSERT_TRUE(factory.take_command());
+    old.reset();
+    ASSERT_TRUE(factory.take_command());
+    auto next = factory.create();
+    auto second = first;
+    second.envelope.session = "talk-new";
+    EXPECT_FALSE(next->begin(second));
+    ASSERT_TRUE(factory.report_stopped("talk-old", "1", 1));
+    EXPECT_TRUE(next->begin(second));
 }
 
 // 自然暂断沿原本机租约和同Peer，只允许首次五秒内恢复，不改变协议媒体代次或重新采集。
@@ -553,7 +650,10 @@ TEST(BrowserIPCMedia, TalkNaturalConnectivityFencesOldLeaseAndUnestablishedMedia
         EXPECT_TRUE(original->connected());
     }
     original->close();
-    factory.take_command();
+    const auto stop = factory.take_command();
+    ASSERT_TRUE(stop);
+    EXPECT_NE(stop->find(R"("mediaRevision":1)"), std::string::npos);
+    ASSERT_TRUE(factory.report_stopped("natural-reused", "1", 1));
     auto replacement = factory.create();
     ASSERT_TRUE(replacement->begin(invite));
     const auto configure = factory.take_command();
@@ -684,7 +784,11 @@ TEST(BrowserIPCMedia, TalkOutputBudgetIndependentFromExistingView) {
     EXPECT_FALSE(second->begin(invite));
     EXPECT_FALSE(factory.take_command());
     talker->close();
-    EXPECT_NE(factory.take_command()->find(R"("sessionId":"talk")"), std::string::npos);
+    const auto stop = factory.take_command();
+    ASSERT_TRUE(stop);
+    EXPECT_NE(stop->find(R"("sessionId":"talk")"), std::string::npos);
+    EXPECT_FALSE(second->begin(invite));
+    ASSERT_TRUE(factory.report_stopped("talk", "2", 1));
     EXPECT_TRUE(second->begin(invite));
     ASSERT_TRUE(viewer->apply_answer("v=0\r\nanswer"));
     EXPECT_TRUE(factory.report_connected("view"));

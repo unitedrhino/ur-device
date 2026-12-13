@@ -124,11 +124,11 @@ WireResult create_voice_command(std::string token, const VoiceCapability& capabi
                                 const VoiceVisionProfile* vision = nullptr);
 // media_offer_command 编码设备Peer已完成候选收集的SDP；仅WebRTC会话使用。
 WireResult media_offer_command(std::string token, std::string session, std::string_view sdp,
-                               Envelope& out);
+                               Envelope& out, std::string_view route = {});
 // media_offer_command 的显式代次入口用于原会话媒体重协商；只编码安全正整数，
 // 不授权恢复、推进状态或创建新会话，代次连续性仍由客户端和平台各自校验。
 WireResult media_offer_command(std::string token, std::string session, std::string_view sdp,
-                               std::uint64_t revision, Envelope& out);
+                               std::uint64_t revision, Envelope& out, std::string_view route = {});
 // text_input_command 编码单轮文字；input_id重试保持不变，不在MQTT内携带媒体字节。
 WireResult text_input_command(std::string token, std::string session, std::string input_id,
                               std::string_view text, bool audio, Envelope& out);
@@ -136,7 +136,7 @@ WireResult text_input_command(std::string token, std::string session, std::strin
 // packet_sequence为audioStart下一发包序号、audioStop本段末包（空段0）；其他方法必须为0。
 WireResult voice_control(std::string token, std::string session, std::string method, std::string id,
                          std::uint64_t revision, Envelope& out, std::uint32_t packet_sequence = 0,
-                         VoiceTransport transport = VoiceTransport::Udp);
+                         VoiceTransport transport = VoiceTransport::Udp, std::string_view route = {});
 // decode_voice_event 只处理 signaling 下行音频控制；未知方法交其他显式适配器，不能默认为成功。
 WireResult decode_voice_event(WireRoute route, std::string_view body, VoiceEvent& out,
                               const VoiceVisionProfile* vision = nullptr);

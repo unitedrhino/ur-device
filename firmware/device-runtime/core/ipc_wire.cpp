@@ -5,6 +5,7 @@
 #include <cJSON.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -22,9 +23,10 @@ bool valid_id(const std::string& value) {
 }
 // valid_capability 限定当前摄像头发布预算，不从平台请求扩大能力。
 bool valid_capability(const IPCCapability& capability) {
-    return valid_id(capability.camera_id) && capability.revision > 0 &&
-           capability.revision <= 9007199254740991ULL && capability.max_publishers >= 1 &&
-           capability.max_publishers <= 4 &&
+    return (capability.audio_only ? capability.microphone && capability.camera_id.empty()
+                                  : valid_id(capability.camera_id)) &&
+           capability.revision > 0 && capability.revision <= 9007199254740991ULL &&
+           capability.max_publishers >= 1 && capability.max_publishers <= 4 &&
            (!capability.participant_roster || capability.conference_talk ||
             capability.human_call) &&
            (!capability.participant_roster_sync ||
@@ -33,6 +35,25 @@ bool valid_capability(const IPCCapability& capability) {
            (!capability.receive_video || capability.human_call) &&
            (!capability.human_call ||
             (capability.microphone && capability.conference_talk && capability.local_accept));
+}
+// ice_endpoint 只接受标准STUN/TURN URL，拒绝空白、用户信息与路径注入。
+bool ice_endpoint(const std::string& value, bool turn) {
+    if (value.empty() || value.size() > 512 ||
+        std::any_of(value.begin(), value.end(), [](unsigned char ch) { return ch <= 32 || ch == 127; }) ||
+        value.find('@') != std::string::npos || value.find('/') != std::string::npos ||
+        value.find('#') != std::string::npos)
+        return false;
+    const auto query = value.find('?');
+    if (query != std::string::npos && (!turn ||
+        (value.substr(query) != "?transport=udp" && value.substr(query) != "?transport=tcp")))
+        return false;
+    const auto colon = value.find(':');
+    if (colon == std::string::npos || colon + 1 >= (query == std::string::npos ? value.size() : query))
+        return false;
+    std::string lower(value.substr(0, colon));
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return turn ? (lower == "turn" || lower == "turns") : (lower == "stun" || lower == "stuns");
 }
 // keys 禁止其它用途字段混入IPC；重复键由公共信封解析器预先拒绝。
 bool keys(const cJSON* object, std::initializer_list<const char*> allowed) {
@@ -133,13 +154,7 @@ WireResult ipc_capability_command(std::string token, const IPCCapability& capabi
     auto* purposes = cJSON_AddArrayToObject(root.get(), "purposes");
     auto* transports = cJSON_AddArrayToObject(root.get(), "transports");
     auto* features = cJSON_AddArrayToObject(root.get(), "features");
-    auto* cameras = cJSON_AddArrayToObject(root.get(), "cameras");
-    auto* camera = cameras ? cJSON_CreateObject() : nullptr;
-    if (camera && !cJSON_AddItemToArray(cameras, camera)) {
-        cJSON_Delete(camera);
-        camera = nullptr;
-    }
-    if (!purposes || !transports || !features || !camera ||
+    if (!purposes || !transports || !features ||
         !cJSON_AddNumberToObject(root.get(), "revision",
                                  static_cast<double>(capability.revision)) ||
         !cJSON_AddItemToArray(purposes, cJSON_CreateString("ipcLiveView")) ||
@@ -148,20 +163,31 @@ WireResult ipc_capability_command(std::string token, const IPCCapability& capabi
         (capability.human_call &&
          !cJSON_AddItemToArray(purposes, cJSON_CreateString("humanCall"))) ||
         !cJSON_AddItemToArray(transports, cJSON_CreateString("webrtc")) ||
-        !cJSON_AddItemToArray(features, cJSON_CreateString("video")) ||
+        (!capability.audio_only &&
+         !cJSON_AddItemToArray(features, cJSON_CreateString("video"))) ||
         (capability.receive_video &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("videoReceive"))) ||
         (capability.participant_roster &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("participantRoster"))) ||
         (capability.participant_roster_sync &&
          !cJSON_AddItemToArray(features, cJSON_CreateString("participantRosterSync"))) ||
-        !cJSON_AddStringToObject(camera, "cameraId", capability.camera_id.c_str()) ||
-        !cJSON_AddNumberToObject(camera, "maxPublishers", capability.max_publishers))
+        (capability.p2p && !cJSON_AddItemToArray(features, cJSON_CreateString("p2p"))))
         return WireResult::Invalid;
-    auto* codecs = cJSON_AddArrayToObject(camera, "codecs");
-    if (!codecs || !cJSON_AddItemToArray(codecs, cJSON_CreateString("H264")) ||
-        (capability.local_accept &&
-         !cJSON_AddItemToArray(features, cJSON_CreateString("localAccept"))))
+    if (!capability.audio_only) {
+        auto* cameras = cJSON_AddArrayToObject(root.get(), "cameras");
+        auto* camera = cameras ? cJSON_CreateObject() : nullptr;
+        if (camera && !cJSON_AddItemToArray(cameras, camera)) {
+            cJSON_Delete(camera);
+            camera = nullptr;
+        }
+        auto* codecs = camera ? cJSON_AddArrayToObject(camera, "codecs") : nullptr;
+        if (!camera || !codecs || !cJSON_AddItemToArray(codecs, cJSON_CreateString("H264")) ||
+            !cJSON_AddStringToObject(camera, "cameraId", capability.camera_id.c_str()) ||
+            !cJSON_AddNumberToObject(camera, "maxPublishers", capability.max_publishers))
+            return WireResult::Invalid;
+    }
+    if (capability.local_accept &&
+        !cJSON_AddItemToArray(features, cJSON_CreateString("localAccept")))
         return WireResult::Invalid;
     if (capability.microphone) {
         auto* audio = cJSON_AddObjectToObject(root.get(), "audio");
@@ -202,13 +228,66 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
     Json root(ur::device::parse_json(envelope.payload.c_str()), cJSON_Delete);
     std::string purpose, admission, transport;
     if (!keys(root.get(),
-              {"purpose", "admission", "cameraId", "transport", "expiresAt", "tracks"}) ||
+              {"purpose", "admission", "cameraId", "sourceId", "transport", "route", "iceServers", "expiresAt", "tracks"}) ||
         !text(root.get(), "purpose", purpose) || purpose != "ipcLiveView" ||
         !text(root.get(), "admission", admission) ||
         (admission != "direct" && admission != "accept") ||
-        !text(root.get(), "cameraId", invite.camera_id) ||
-        invite.camera_id != capability.camera_id || !text(root.get(), "transport", transport) ||
-        transport != "webrtc" || (admission == "accept" && !capability.local_accept))
+        !text(root.get(), "transport", transport) || transport != "webrtc" ||
+        (admission == "accept" && !capability.local_accept))
+        return WireResult::Invalid;
+    const auto* route_item = cJSON_GetObjectItemCaseSensitive(root.get(), "route");
+    if (route_item) {
+        if (!cJSON_IsString(route_item) || !text(root.get(), "route", invite.route) ||
+            (invite.route != "relay" && invite.route != "p2p") ||
+            (invite.route == "p2p" && !capability.p2p))
+            return WireResult::Invalid;
+    }
+    const auto* ice_items = cJSON_GetObjectItemCaseSensitive(root.get(), "iceServers");
+    if (ice_items) {
+        if (invite.route != "p2p" || !cJSON_IsArray(ice_items) || cJSON_GetArraySize(ice_items) > 8)
+            return WireResult::Invalid;
+        for (const auto* item = ice_items->child; item; item = item->next) {
+            if (!keys(item, {"urls", "username", "credential"}))
+                return WireResult::Invalid;
+            IPCIceServer server;
+            const auto* urls = cJSON_GetObjectItemCaseSensitive(item, "urls");
+            const auto* username = cJSON_GetObjectItemCaseSensitive(item, "username");
+            const auto* credential = cJSON_GetObjectItemCaseSensitive(item, "credential");
+            if (!cJSON_IsString(urls) || (username == nullptr) != (credential == nullptr) ||
+                (username && (!cJSON_IsString(username) || !cJSON_IsString(credential))))
+                return WireResult::Invalid;
+            server.urls = urls->valuestring;
+            if (cJSON_IsString(username)) {
+                server.username = username->valuestring;
+                server.credential = credential->valuestring;
+                if (!valid_id(server.username) || server.credential.empty() ||
+                    server.credential.size() > 512)
+                    return WireResult::Invalid;
+            }
+            const bool turn = server.urls.rfind("turn:", 0) == 0 || server.urls.rfind("turns:", 0) == 0 ||
+                              server.urls.rfind("TURN:", 0) == 0 || server.urls.rfind("TURNS:", 0) == 0;
+            if (!ice_endpoint(server.urls, turn) || (turn ? server.username.empty() : !server.username.empty()))
+                return WireResult::Invalid;
+            invite.ice_servers.push_back(std::move(server));
+        }
+    }
+    const auto* camera_item = cJSON_GetObjectItemCaseSensitive(root.get(), "cameraId");
+    const auto* source_item = cJSON_GetObjectItemCaseSensitive(root.get(), "sourceId");
+    if ((camera_item == nullptr) == (source_item == nullptr))
+        return WireResult::Invalid;
+    std::string selected_source;
+    if (camera_item) {
+        if (!cJSON_IsString(camera_item) || !text(root.get(), "cameraId", invite.camera_id) ||
+            invite.camera_id != capability.camera_id)
+            return WireResult::Invalid;
+        selected_source = invite.camera_id;
+    } else {
+        if (!cJSON_IsString(source_item) || !text(root.get(), "sourceId", invite.source_id))
+            return WireResult::Invalid;
+        selected_source = invite.source_id;
+    }
+    if (capability.audio_only ? selected_source != "mic"
+                              : selected_source != capability.camera_id)
         return WireResult::Invalid;
     const auto* expiry = cJSON_GetObjectItemCaseSensitive(root.get(), "expiresAt");
     const auto* tracks = cJSON_GetObjectItemCaseSensitive(root.get(), "tracks");
@@ -228,7 +307,7 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
             direction != "sendonly" || state != "requested" || id == invite.video_track ||
             id == invite.audio_track)
             return WireResult::Invalid;
-        if (kind == "video" && source == invite.camera_id && codec == "H264" &&
+        if (kind == "video" && source == selected_source && codec == "H264" &&
             invite.video_track.empty())
             invite.video_track = id;
         else if (kind == "audio" && source == "mic" && codec == "opus" && capability.microphone &&
@@ -237,7 +316,8 @@ WireResult decode_ipc_invite(WireRoute route, std::string_view body,
         else
             return WireResult::Invalid;
     }
-    if (invite.video_track.empty())
+    if (capability.audio_only ? (!invite.video_track.empty() || invite.audio_track.empty())
+                              : invite.video_track.empty())
         return WireResult::Invalid;
     out = std::move(invite);
     return WireResult::Ok;
@@ -488,6 +568,125 @@ WireResult decode_media_updated(WireRoute route, std::string_view body, MediaUpd
                !text(data.get(), "requestToken", event.request_token))
         return WireResult::Invalid;
     out = std::move(event);
+    return WireResult::Ok;
+}
+// decode_ipc_route_switch 严格绑定原IPC腿、事件水位和平台固定路由切换字段。
+WireResult decode_ipc_route_switch(WireRoute route, const Envelope& envelope,
+                                   IPCRouteSwitchNotice& out) {
+    out = {};
+    if (route != WireRoute::Signaling)
+        return WireResult::WrongRoute;
+    if (envelope.method != "mediaUpdated" || envelope.request || envelope.code ||
+        !envelope.event_sequence || *envelope.event_sequence == 0 || envelope.message_sequence ||
+        envelope.session.empty() || envelope.session.size() > 64 ||
+        !valid_id(envelope.session))
+        return WireResult::Invalid;
+    Json data(ur::device::parse_json(envelope.payload.c_str()), cJSON_Delete);
+    IPCRouteSwitchNotice notice;
+    notice.session = envelope.session;
+    notice.event_sequence = *envelope.event_sequence;
+    if (!data || !exact(data.get(), {"switchId", "stage", "previousRoute", "route",
+                                     "previousMediaRevision", "mediaRevision", "expiresAt"}) ||
+        !text(data.get(), "switchId", notice.switch_id) ||
+        !text(data.get(), "stage", notice.stage) ||
+        !text(data.get(), "previousRoute", notice.previous_route) ||
+        !text(data.get(), "route", notice.route) ||
+        !exact_number(data.get(), "previousMediaRevision", notice.previous_media_revision) ||
+        !exact_number(data.get(), "mediaRevision", notice.media_revision) ||
+        !exact_number(data.get(), "expiresAt", notice.expires_at))
+        return WireResult::Invalid;
+    if ((notice.stage != "stop" && notice.stage != "negotiate") ||
+        notice.previous_route != "p2p" || notice.route != "relay" ||
+        notice.previous_media_revision >= 9007199254740991ULL ||
+        notice.media_revision != notice.previous_media_revision + 1 ||
+        notice.expires_at == 0)
+        return WireResult::Invalid;
+    out = std::move(notice);
+    return WireResult::Ok;
+}
+// ipc_route_stop_command 只编码已经实际停止的原P2P Peer事实。
+WireResult ipc_route_stop_command(std::string token, std::string session,
+                                  std::string switch_id, std::uint64_t media_revision,
+                                  Envelope& out) {
+    out = {};
+    if (!valid_id(token) || session.empty() || session.size() > 64 || !valid_id(session) ||
+        !valid_id(switch_id) || media_revision == 0 || media_revision >= 9007199254740991ULL)
+        return WireResult::Invalid;
+    Json params(cJSON_CreateObject(), cJSON_Delete);
+    if (!params || !cJSON_AddStringToObject(params.get(), "switchId", switch_id.c_str()) ||
+        !cJSON_AddStringToObject(params.get(), "state", "stopped") ||
+        !cJSON_AddStringToObject(params.get(), "route", "p2p") ||
+        !cJSON_AddRawToObject(params.get(), "mediaRevision",
+                              std::to_string(media_revision).c_str()))
+        return WireResult::Invalid;
+    char* raw = cJSON_PrintUnformatted(params.get());
+    if (!raw)
+        return WireResult::Invalid;
+    Envelope command;
+    command.token = std::move(token);
+    command.method = "mediaState";
+    command.session = std::move(session);
+    command.payload = raw;
+    cJSON_free(raw);
+    std::string encoded;
+    if (encode_envelope(command, encoded) != DecodeResult::Ok)
+        return WireResult::Invalid;
+    out = std::move(command);
+    return WireResult::Ok;
+}
+// ipc_media_failed_command 只上报原P2P媒体代次失败，不隐式创建relay或新会话。
+WireResult ipc_media_failed_command(std::string token, std::string session,
+                                    std::uint64_t media_revision, std::string_view reason,
+                                    Envelope& out) {
+    out = {};
+    if (!valid_id(token) || session.empty() || session.size() > 64 || !valid_id(session) ||
+        media_revision == 0 || media_revision >= 9007199254740991ULL ||
+        reason.empty() || reason.size() > 128 ||
+        std::any_of(reason.begin(), reason.end(),
+                    [](unsigned char ch) { return ch < 0x20U || ch == 0x7fU; }))
+        return WireResult::Invalid;
+    Json params(cJSON_CreateObject(), cJSON_Delete);
+    const std::string owned_reason(reason);
+    if (!params || !cJSON_AddStringToObject(params.get(), "state", "failed") ||
+        !cJSON_AddStringToObject(params.get(), "route", "p2p") ||
+        !cJSON_AddRawToObject(params.get(), "mediaRevision",
+                              std::to_string(media_revision).c_str()) ||
+        !cJSON_AddStringToObject(params.get(), "reason", owned_reason.c_str()))
+        return WireResult::Invalid;
+    char* raw = cJSON_PrintUnformatted(params.get());
+    if (!raw)
+        return WireResult::Invalid;
+    Envelope command;
+    command.token = std::move(token);
+    command.method = "mediaState";
+    command.session = std::move(session);
+    command.payload = raw;
+    cJSON_free(raw);
+    std::string encoded;
+    if (encode_envelope(command, encoded) != DecodeResult::Ok)
+        return WireResult::Invalid;
+    out = std::move(command);
+    return WireResult::Ok;
+}
+// decode_ipc_route_stop_fact 拒绝非原session、额外字段及伪造Stopped结果。
+WireResult decode_ipc_route_stop_fact(const Envelope& request, IPCRouteStopFact& out) {
+    out = {};
+    if (request.method != "mediaState" || !request.request || request.code ||
+        request.event_sequence || request.message_sequence || request.session.empty() ||
+        request.session.size() > 64 || !valid_id(request.session))
+        return WireResult::Invalid;
+    Json params(ur::device::parse_json(request.payload.c_str()), cJSON_Delete);
+    IPCRouteStopFact fact;
+    if (!params || !exact(params.get(), {"switchId", "state", "route", "mediaRevision"}) ||
+        !text(params.get(), "switchId", fact.switch_id) ||
+        !literal(params.get(), "state", "stopped") || !literal(params.get(), "route", "p2p") ||
+        !exact_number(params.get(), "mediaRevision", fact.media_revision) ||
+        fact.media_revision >= 9007199254740991ULL)
+        return WireResult::Invalid;
+    fact.envelope = request;
+    fact.state = "stopped";
+    fact.route = "p2p";
+    out = std::move(fact);
     return WireResult::Ok;
 }
 }  // namespace ur::device

@@ -4,6 +4,7 @@
 #include <cJSON.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <memory>
 
@@ -70,6 +71,7 @@ struct IPCPeerState {
     bool natural_suspended = false;     // 暂断期间actual connected为false，不假报连通。
     bool natural_expired = false;       // 到期永久关闭恢复许可，不能晚连通复活。
     bool natural_notified = false;      // 固定过期只交宿主一次，避免重复结束和通知。
+    bool stop_confirmed = false;        // 相同租约和代次的网页实际Stopped回执已完成。
 };
 }  // namespace
 
@@ -79,12 +81,15 @@ struct BrowserIPCMediaFactory::Shared {
     std::map<std::string, std::weak_ptr<IPCPeerState>> peers;  // 独立观看会话索引。
     bool failed = false;                                       // 队列故障后拒绝所有副作用。
     bool conference_talk = false;  // 宿主明确开启驱动，不从平台邀请推断。
-    std::uint64_t next_talk_release = 0;  // 无gate对讲同进程唯一原驱动租约，不跨端授予许可。
+    std::uint64_t next_release_id = 0;  // 无gate媒体的本地唯一次序，只用于资源交接旁证。
     CaptureGate* gate = nullptr;   // 统一宿主的同一mic/speaker/camera预约器，旧驱动默认无此限制。
     // Reservation 保留至原实际停止，旧Peer析构后迟到Stopped仍须有原身份匹配。
     struct Reservation {
         std::uint64_t lease;
+        std::uint64_t revision;
         bool stopping = false;
+        bool talk = false;  // 即使Peer对象销毁，扬声器预算也保留到原租约确认停止。
+        std::weak_ptr<IPCPeerState> peer;
     };
     std::map<std::string, Reservation> reservations;  // 至多真实有界预约数，不保存已释放历史。
     // emit 序列化固定指令，不将原设备报文或认证信息转交页面。
@@ -115,21 +120,47 @@ struct BrowserIPCMediaFactory::Shared {
             failed = true;
             return false;
         }
-        if (gate) {
-            const auto reservation = reservations.find(state.session);
-            if (reservation == reservations.end() ||
-                !cJSON_AddStringToObject(object.get(), "releaseId",
-                                         std::to_string(reservation->second.lease).c_str())) {
-                failed = true;
+        if (invite && !invite->ice_servers.empty()) {
+            auto* servers = cJSON_AddArrayToObject(object.get(), "iceServers");
+            if (!servers)
                 return false;
+            for (const auto& server : invite->ice_servers) {
+                auto* item = cJSON_CreateObject();
+                if (!item || !cJSON_AddStringToObject(item, "urls", server.urls.c_str()) ||
+                    (!server.username.empty() && !cJSON_AddStringToObject(item, "username", server.username.c_str())) ||
+                    (!server.credential.empty() && !cJSON_AddStringToObject(item, "credential", server.credential.c_str())) ||
+                    !cJSON_AddItemToArray(servers, item)) {
+                    cJSON_Delete(item);
+                    failed = true;
+                    return false;
+                }
             }
-        } else if (!state.speaker_track.empty() &&
-                   (!state.release_id || !cJSON_AddStringToObject(
-                       object.get(), "releaseId", std::to_string(state.release_id).c_str()))) {
+        }
+        if (invite && !invite->track_states.empty()) {
+            auto* track_states = cJSON_AddObjectToObject(object.get(), "trackStates");
+            if (!track_states)
+                return false;
+            for (const auto& item : invite->track_states) {
+                const bool authorized = item.first == invite->video_track ||
+                                        item.first == invite->audio_track ||
+                                        item.first == invite->speaker_track;
+                if (!authorized || !track_id(item.first) ||
+                    (item.second != "active" && item.second != "paused" && item.second != "stopped") ||
+                    !cJSON_AddStringToObject(track_states, item.first.c_str(), item.second.c_str()))
+                    return false;
+            }
+        }
+        const auto reservation = reservations.find(state.session);
+        if (reservation == reservations.end() ||
+            reservation->second.lease != state.release_id ||
+            reservation->second.revision != state.revision ||
+            !cJSON_AddStringToObject(object.get(), "releaseId",
+                                     std::to_string(reservation->second.lease).c_str())) {
             failed = true;
             return false;
         }
-        if ((state.revision > 1 || std::string_view(kind) == "ipcRecover") &&
+        if ((state.revision > 1 || std::string_view(kind) == "ipcConfigure" ||
+             std::string_view(kind) == "ipcRecover" || std::string_view(kind) == "ipcStop") &&
             !cJSON_AddRawToObject(object.get(), "mediaRevision",
                                   std::to_string(state.revision).c_str()))
             return false;
@@ -158,46 +189,57 @@ public:
     // begin 只允许一次绑定，预算和重复会话检查先于浏览器采集。
     bool begin(const IPCInvite& invite) override {
         const bool talk = !invite.speaker_track.empty();
-        // 最小完整轨计划：对讲两条不同音轨且无视频，观看至少有视频；旧工厂拒绝对讲。
+        // 最小完整轨计划：对讲两条不同音轨且无视频，观看可视频-only、音频-only或组合。
         if (talk ? (!shared_->conference_talk || !invite.video_track.empty() ||
                     !track_id(invite.audio_track) || !track_id(invite.speaker_track) ||
                     invite.audio_track == invite.speaker_track)
-                 : (!track_id(invite.video_track) ||
+                 : ((invite.video_track.empty() && invite.audio_track.empty()) ||
+                    (!invite.video_track.empty() && !track_id(invite.video_track)) ||
                     (!invite.audio_track.empty() && !track_id(invite.audio_track))))
             return false;
         if (shared_->failed || state_->begun || state_->closed || !id(invite.envelope.session) ||
+            invite.media_revision == 0 || invite.media_revision > 9007199254740991ULL ||
             shared_->peers.size() >= 4 || shared_->peers.count(invite.envelope.session) != 0 ||
             shared_->reservations.count(invite.envelope.session) != 0)
             return false;
         // 一个设备的扬声器只能被一个会议腿持有；不限制该会议内合法成员同时发言。
         if (talk) {
-            for (const auto& item : shared_->peers) {
-                auto peer = item.second.lock();
-                if (peer && !peer->closed && !peer->speaker_track.empty())
+            for (const auto& item : shared_->reservations) {
+                if (item.second.talk)
                     return false;
             }
         }
         state_->session = invite.envelope.session;
+        state_->revision = invite.media_revision;
         state_->video_track = invite.video_track;
         state_->audio_track = invite.audio_track;
         state_->speaker_track = invite.speaker_track;
+        std::uint64_t lease = 0;
         if (shared_->gate) {
-            const auto lease = shared_->gate->acquire(!invite.audio_track.empty(), talk,
-                                                      !invite.video_track.empty());
-            if (!lease)
+            const auto acquired = shared_->gate->acquire(!invite.audio_track.empty(), talk,
+                                                         !invite.video_track.empty());
+            if (!acquired)
                 return false;
-            shared_->reservations.emplace(
-                state_->session, BrowserIPCMediaFactory::Shared::Reservation{*lease, false});
-            state_->release_id = *lease;
-        } else if (talk) {
-            if (shared_->next_talk_release >= 9007199254740991ULL)
+            lease = *acquired;
+        } else {
+            if (shared_->next_release_id >= 9007199254740991ULL)
                 return false;
-            state_->release_id = ++shared_->next_talk_release;
+            lease = ++shared_->next_release_id;
         }
+        if (lease == 0 || lease > 9007199254740991ULL) {
+            if (shared_->gate && lease != 0)
+                shared_->gate->release(lease);
+            return false;
+        }
+        state_->release_id = lease;
+        shared_->reservations.emplace(state_->session,
+                                      BrowserIPCMediaFactory::Shared::Reservation{
+                                          lease, state_->revision, false, talk, state_});
         if (!shared_->emit("ipcConfigure", *state_, &invite)) {
             const auto reservation = shared_->reservations.find(state_->session);
             if (reservation != shared_->reservations.end()) {
-                shared_->gate->release(reservation->second.lease);
+                if (shared_->gate)
+                    shared_->gate->release(reservation->second.lease);
                 shared_->reservations.erase(reservation);
             }
             return false;
@@ -229,6 +271,10 @@ public:
             return false;
         state_->revision = revision;
         state_->connected = state_->answered = false;
+        const auto reservation = shared_->reservations.find(state_->session);
+        if (reservation == shared_->reservations.end())
+            return false;
+        reservation->second.revision = revision;
         return shared_->emit("ipcRecover", *state_);
     }
     // control_track
@@ -258,6 +304,15 @@ public:
              command.profile != "high" && command.profile != "audioOnly"))
             return false;
         return shared_->emit("ipcQuality", *state_, nullptr, {}, nullptr, &command);
+    }
+    // stop_lease 返回当前Peer创建时分配的唯一资源票据，不能从浏览器回调自报。
+    std::uint64_t stop_lease() const override { return state_->release_id; }
+    // media_revision 返回当前Peer实际接受的ICE代次。
+    std::uint64_t media_revision() const override { return state_->revision; }
+    // stop_confirmed 仅接受同Peer真实停止完成后写入的本地事实。
+    bool stop_confirmed(std::uint64_t lease, std::uint64_t revision) const override {
+        return state_->stop_confirmed && state_->closed && lease == state_->release_id &&
+               revision == state_->revision;
     }
     // close 保留停止命令直到宿主消费；不影响其它观看者的采集引用。
     void close() override {
@@ -314,7 +369,22 @@ bool decode_ipc_browser(std::string_view body, IPCBrowserRequest& out) {
             if (count != 4 || !release_id(request.token) ||
                 (request.state != "connected" && request.state != "disconnected"))
                 return false;
-        } else if (request.kind == "ipcStopped" || request.kind == "callStopped") {
+        } else if (request.kind == "ipcStopped") {
+            request.token = string_field(object.get(), "releaseId");
+            const auto* revision = cJSON_GetObjectItemCaseSensitive(object.get(), "mediaRevision");
+            if (count != 4 || !release_id(request.token) || !cJSON_IsNumber(revision) ||
+                !std::isfinite(revision->valuedouble) || revision->valuedouble < 1 ||
+                revision->valuedouble > 9007199254740991.0 ||
+                std::floor(revision->valuedouble) != revision->valuedouble)
+                return false;
+            request.media_revision = static_cast<std::uint64_t>(revision->valuedouble);
+            const auto parsed = std::from_chars(request.token.data(),
+                                                request.token.data() + request.token.size(),
+                                                request.release_lease);
+            if (parsed.ec != std::errc{} || parsed.ptr != request.token.data() + request.token.size() ||
+                request.release_lease == 0 || request.release_lease > 9007199254740991ULL)
+                return false;
+        } else if (request.kind == "callStopped") {
             request.token = string_field(object.get(), "releaseId");
             if (count != 3 || !release_id(request.token))
                 return false;
@@ -331,6 +401,22 @@ bool decode_ipc_browser(std::string_view body, IPCBrowserRequest& out) {
         } else if (request.kind == "callConnected" || request.kind == "callFailure") {
             request.token = string_field(object.get(), "releaseId");
             if (count != 3 || !release_id(request.token))
+                return false;
+        } else if (request.kind == "ipcFailure") {
+            request.token = string_field(object.get(), "releaseId");
+            request.reason = string_field(object.get(), "reason");
+            const auto* revision = cJSON_GetObjectItemCaseSensitive(object.get(), "mediaRevision");
+            if (count != 5 || !release_id(request.token) || request.reason != "transportFailed" ||
+                !cJSON_IsNumber(revision) || !std::isfinite(revision->valuedouble) ||
+                revision->valuedouble < 1 || revision->valuedouble > 9007199254740991.0 ||
+                std::floor(revision->valuedouble) != revision->valuedouble)
+                return false;
+            request.media_revision = static_cast<std::uint64_t>(revision->valuedouble);
+            const auto parsed = std::from_chars(request.token.data(),
+                                                request.token.data() + request.token.size(),
+                                                request.release_lease);
+            if (parsed.ec != std::errc{} || parsed.ptr != request.token.data() + request.token.size() ||
+                request.release_lease == 0 || request.release_lease > 9007199254740991ULL)
                 return false;
         } else if (request.kind == "ipcSetQuality") {
             request.track = string_field(object.get(), "trackId");
@@ -376,8 +462,7 @@ bool decode_ipc_browser(std::string_view body, IPCBrowserRequest& out) {
                 request.sdp.size() > 49152 || request.sdp.substr(0, 5) != "v=0\r\n")
                 return false;
         } else if (count != 2 || (request.kind != "ipcConnected" && request.kind != "ipcAccept" &&
-                                  request.kind != "ipcEnd" && request.kind != "ipcFailure" &&
-                                  request.kind != "ipcSync"))
+                                  request.kind != "ipcEnd" && request.kind != "ipcSync"))
             return false;
     }
     out = std::move(request);
@@ -545,14 +630,37 @@ BrowserIPCMediaFactory::BrowserIPCMediaFactory(bool conference_talk, CaptureGate
     shared_->gate = gate;
 }
 // report_stopped 只接受实际关闭中的原租约，错会话、提前和重复回执均不能释放资源。
-bool BrowserIPCMediaFactory::report_stopped(std::string_view session, std::string_view release_id) {
+bool BrowserIPCMediaFactory::report_stopped(std::string_view session, std::string_view release_id,
+                                            std::uint64_t media_revision) {
     const auto found = shared_->reservations.find(std::string(session));
-    if (!shared_->gate || found == shared_->reservations.end() || !found->second.stopping ||
+    if (found == shared_->reservations.end() || !found->second.stopping ||
         release_id != std::to_string(found->second.lease) ||
-        !shared_->gate->release(found->second.lease))
+        media_revision != found->second.revision)
         return false;
+    const auto peer = found->second.peer.lock();
+    if (peer && (!peer->closed || peer->release_id != found->second.lease ||
+                 peer->revision != found->second.revision))
+        return false;
+    if (shared_->gate && !shared_->gate->release(found->second.lease))
+        return false;
+    if (peer)
+        peer->stop_confirmed = true;
     shared_->reservations.erase(found);
     return true;
+}
+// report_failure 核验当前活Peer租约，旧Peer失败回调不能结束同session后继代次。
+bool BrowserIPCMediaFactory::report_failure(std::string_view session,
+                                            std::string_view release_id,
+                                            std::uint64_t media_revision) const {
+    const auto reservation = shared_->reservations.find(std::string(session));
+    const auto peer_entry = shared_->peers.find(std::string(session));
+    if (reservation == shared_->reservations.end() || reservation->second.stopping ||
+        release_id != std::to_string(reservation->second.lease) ||
+        reservation->second.revision != media_revision || peer_entry == shared_->peers.end())
+        return false;
+    const auto peer = peer_entry->second.lock();
+    return peer && !peer->closed && peer->release_id == reservation->second.lease &&
+           peer->revision == media_revision;
 }
 // supports_talk 不因报文到达启用驱动，背压故障后不宣称还能接受新对讲。
 bool BrowserIPCMediaFactory::supports_talk() const {

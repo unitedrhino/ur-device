@@ -74,9 +74,14 @@ int run(unsigned port) {
     const auto roster_sync =
         environment_flag("UR_IPC_PARTICIPANT_ROSTER_SYNC");  // 默认关闭，仅原连接全量查询。
     const auto camera = env("UR_IPC_CAMERA_ID");             // 新模式显式绑定真实声明的本地画面源。
+    const auto audio_only = environment_flag("UR_IPC_AUDIO_ONLY"); // 纯音频观看不声明摄像头或对讲。
+    const auto p2p = environment_flag("UR_IPC_P2P");               // 显式声明真实P2P Peer能力。
     if (token.empty() || instance.empty() || !credentials || !mqtt_port ||
-        env("UR_MQTT_HOST").empty() || !microphone || !conference_talk || !human_enabled ||
-        !roster_enabled || !roster_sync || !privacy_enabled || !receive_video ||
+        env("UR_MQTT_HOST").empty() || !microphone ||
+        (audio_only ? (*conference_talk || *human_enabled || *roster_enabled || *roster_sync ||
+                        *receive_video || !camera.empty())
+                    : (!*conference_talk || !*human_enabled || !*roster_enabled || !*roster_sync ||
+                       !*privacy_enabled || !*receive_video)) ||
         (*receive_video && !*human_enabled) ||
         (*roster_sync &&
          !ipc_browser_sync_configuration(*roster_sync, *roster_enabled, *conference_talk)) ||
@@ -134,6 +139,10 @@ int run(unsigned port) {
     capability.participant_roster = *roster_enabled;
     capability.participant_roster_sync = *roster_sync;
     capability.receive_video = *receive_video;
+    capability.audio_only = *audio_only;
+    capability.p2p = *p2p;
+    if (audio_only)
+        capability.camera_id.clear();
     if (!camera.empty())
         capability.camera_id = camera;
     IPCClient client(mqtt, factory, up, down, instance, capability);
@@ -145,6 +154,7 @@ int run(unsigned port) {
         projected_syncs;  // 有界原腿查询投影；不保存平台正文或token。
     const auto cap_token = instance + "-capability";
     bool started = false, available = false, done = false, failed = false;
+    bool capability_ready = false, capability_sent = false;  // 上线落库后再上报，避免来源建立竞态。
     int subscription = 0;
     // 原连接的独立事件SUBACK，不能借信令订阅成功准入。
     int doorbell_subscription = 0;
@@ -288,8 +298,10 @@ int run(unsigned port) {
                         failed = done = true;
                 }
             } else if (request.kind == "ipcStopped") {
-                // 迟到回执只可能释放原租约，不得让新观看者失败或重建任何资源。
-                factory.report_stopped(request.session, request.token);
+                // 原浏览器租约释放成功后，再向会话核心确认同腿同代次的实际停止事实。
+                if (factory.report_stopped(request.session, request.token, request.media_revision))
+                    client.media_stopped(request.session, request.release_lease,
+                                         request.media_revision, now);
             } else if (request.kind == "callStopped") {
                 call_media.report_stopped(request.session, request.token);
             } else if (*human_enabled && request.kind == "callAccept") {
@@ -336,28 +348,35 @@ int run(unsigned port) {
                 failed = done = true;
                 break;
             } else if (request.kind == "ipcOffer") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;  // 旧驱动事实不终止新代次。
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 原Peer迟到SDP不能越过停止屏障。
                 if (!client.offer_ready(request.session, request.sdp, now, request.media_revision))
                     client.end(request.session, now);
             } else if (request.kind == "ipcConnectivity") {
+                if (client.route_switch_pending(request.session))
+                    continue;  // 切路期间原P2P连接观察不改变停止状态。
                 const auto result = factory.report_connectivity(request.session, request.token,
                                                                 request.state == "connected", now);
                 if (result != Result::Applied && result != Result::Duplicate &&
                     result != Result::Stale)
                     client.end(request.session, now);
             } else if (request.kind == "ipcConnected") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 旧P2P连通回执不能复活切换中的Peer。
                 if (!factory.report_connected(request.session, request.media_revision) ||
                     !client.media_connected(request.session, now, request.media_revision))
                     client.end(request.session, now);
             } else if (request.kind == "ipcDisconnected") {
-                if (client.media_revision(request.session) != request.media_revision)
-                    continue;
+                if (client.route_switch_pending(request.session) ||
+                    client.media_revision(request.session) != request.media_revision)
+                    continue;  // 旧P2P失联事实由平台切换事务拥有。
                 if (!client.media_disconnected(request.session, request.media_revision, now))
                     client.end(request.session, now);
             } else if (request.kind == "ipcTrackApplied") {
+                if (client.route_switch_pending(request.session))
+                    continue;  // 旧P2P轨控制完成事实已随失败/切路退休。
                 if (!client.track_applied(request.session, request.token, request.state,
                                           request.success, now))
                     client.end(request.session, now);
@@ -378,8 +397,14 @@ int run(unsigned port) {
                                   ? "ipc_local_accept_ok\n"
                                   : "ipc_local_accept_rejected\n")
                           << std::flush;
-            } else if (request.kind == "ipcEnd" || request.kind == "ipcFailure")
+            } else if (request.kind == "ipcEnd")
                 client.end(request.session, now);
+            else if (request.kind == "ipcFailure" && !client.route_switch_pending(request.session) &&
+                     client.media_revision(request.session) == request.media_revision &&
+                     factory.report_failure(request.session, request.token, request.media_revision) &&
+                     !client.media_failed(request.session, request.release_lease,
+                                          request.media_revision, request.reason, now))
+                client.end(request.session, now);  // 仅当前P2P失败报告切换意图，其他失败仍安全终止。
         }
         if (done)
             break;
@@ -431,14 +456,10 @@ int run(unsigned port) {
                 }
             } else if (event->kind == MqttEvent::Kind::Subscribed &&
                        event->operation == subscription) {
-                Envelope command;
-                std::string body;
-                if (event->code != 0 ||
-                    ipc_capability_command(cap_token, capability, command) != WireResult::Ok ||
-                    encode_envelope(command, body) != DecodeResult::Ok ||
-                    requests.submit({cap_token, {}, "capabilityReport", up, body}, now) !=
-                        SubmitResult::Accepted)
+                if (event->code != 0)
                     failed = done = true;
+                else
+                    capability_ready = true;
             } else if (event->kind == MqttEvent::Kind::Message && privacy.enabled() &&
                        event->topic == privacy.reply_topic()) {
                 privacy.receive(event->topic, event->body, now);
@@ -532,6 +553,17 @@ int run(unsigned port) {
                 doorbell_ready = false;
                 failed = done = true;
             }
+        }
+        if (capability_ready && !capability_sent && now - startup >= 1000) {
+            // 真机连接后约9秒才上报；模拟设备保留1秒上线落库窗口，不改变信令语义。
+            Envelope command;
+            std::string body;
+            capability_sent = true;
+            if (ipc_capability_command(cap_token, capability, command) != WireResult::Ok ||
+                encode_envelope(command, body) != DecodeResult::Ok ||
+                requests.submit({cap_token, {}, "capabilityReport", up, body}, now) !=
+                    SubmitResult::Accepted)
+                failed = done = true;
         }
         requests.tick(now);
         // HAL固定截止独立于网页定时器；失联页面不能留下无限占用的原麦克风。

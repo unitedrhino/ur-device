@@ -5,6 +5,7 @@
 #include <cJSON.h>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 namespace ur::device {
@@ -50,6 +51,14 @@ std::optional<std::uint64_t> IPCClient::media_revision(std::string_view session)
     const auto found = views_.find(std::string(session));
     return found == views_.end() ? std::optional<std::uint64_t>{} : found->second.media_revision;
 }
+// route_switch_pending 报告原P2P事务是否已开始且尚未完成，供宿主隔离旧驱动回调。
+bool IPCClient::route_switch_pending(std::string_view session) const {
+    const auto found = views_.find(std::string(session));
+    return found != views_.end() &&
+           ((!found->second.route_switch_id.empty() && !found->second.route_switch_completed) ||
+            found->second.media_failure_pending || found->second.media_failure_acked) &&
+           found->second.phase != IPCPhase::Ended && found->second.phase != IPCPhase::Ending;
+}
 // participants 不将纯预览、未建立或已结束腿投影成已获得会议完整成员信息。
 const std::vector<RosterParticipant>* IPCClient::participants(std::string_view session) const {
     const auto found = views_.find(std::string(session));
@@ -80,7 +89,7 @@ bool IPCClient::sync(std::string_view session, std::uint64_t now, std::uint64_t 
     wall_high_water_ = std::max(wall_high_water_, wall_ms);
     const auto found = views_.find(std::string(session));
     if (!capability_.participant_roster_sync || !capability_.participant_roster ||
-        found == views_.end())
+        found == views_.end() || route_switch_pending(session))
         return false;
     auto& view = found->second;
     if (view.phase != IPCPhase::Active || !view.established || !view.media ||
@@ -126,7 +135,7 @@ bool IPCClient::media_update(std::string_view session, std::string_view track_id
                              std::string_view profile, std::uint64_t now) {
     // NOLINTEND(bugprone-easily-swappable-parameters)
     const auto found = views_.find(std::string(session));
-    if (found == views_.end())
+    if (found == views_.end() || route_switch_pending(session))
         return false;
     auto& view = found->second;
     // 与媒体控制在途严格互斥：驱动请求或未完成修订期间不投新计划，避免旧代次副作用。
@@ -241,6 +250,12 @@ void IPCClient::finish(View& view, std::uint64_t now) {
     view.update_token.clear();
     view.update_track.clear();
     view.update_deferred_report.reset();
+    view.p2p_offer_token.clear();
+    view.p2p_answer_sdp.clear();
+    view.media_failure_pending = view.media_failure_acked = false;
+    view.media_failure_token.clear();
+    view.media_failure_reason.clear();
+    view.media_failure_deadline = 0;
     view.roster.clear();  // 原腿终态立即清名册，不等网络确认或保留墓碑结束才移除。
     view.roster_sequence = 0;
     if (view.sync_state == RequestState::Pending)
@@ -290,7 +305,8 @@ bool IPCClient::accept(std::string_view session, std::uint64_t now, std::uint64_
 bool IPCClient::offer_ready(std::string_view session, std::string_view sdp, std::uint64_t now,
                             std::uint64_t revision) {
     const auto found = views_.find(std::string(session));
-    if (found == views_.end() || found->second.phase != IPCPhase::Negotiating)
+    if (found == views_.end() || found->second.phase != IPCPhase::Negotiating ||
+        route_switch_pending(session))
         return false;
     auto& view = found->second;
     if (revision != view.media_revision ||
@@ -298,9 +314,13 @@ bool IPCClient::offer_ready(std::string_view session, std::string_view sdp, std:
         return false;
     Envelope command;
     if (media_offer_command(instance_ + "-" + std::to_string(++serial_), std::string(session), sdp,
-                            view.media_revision, command) != WireResult::Ok ||
+                            view.media_revision, command, view.invite.route) != WireResult::Ok ||
         !send(view, std::move(command), now))
         return false;
+    if (view.invite.route == "p2p") {
+        view.p2p_offer_token = view.pending_token;
+        view.p2p_answer_sdp.clear();
+    }
     view.phase = IPCPhase::Connecting;
     return true;
 }
@@ -312,14 +332,15 @@ bool IPCClient::media_connected(std::string_view session, std::uint64_t now,
         return false;
     auto& view = found->second;
     if (revision != view.media_revision || view.phase != IPCPhase::Connecting ||
-        (view.recovering &&
+        route_switch_pending(session) || (view.recovering &&
          (now < view.recovery_started || now - view.recovery_started >= 15000)) ||
-        !view.pending_token.empty() || !view.media || !view.media->connected())
+        !view.pending_token.empty() || !view.media || !view.media->connected() ||
+        (view.invite.route == "p2p" && view.p2p_answer_sdp.empty()))
         return false;
     Envelope command;
     if (voice_control(instance_ + "-" + std::to_string(++serial_), std::string(session),
                       "mediaState", "connected", view.media_revision, command, 0,
-                      VoiceTransport::WebRTC) != WireResult::Ok ||
+                      VoiceTransport::WebRTC, view.invite.route) != WireResult::Ok ||
         !send(view, std::move(command), now))
         return false;
     view.phase = IPCPhase::WaitingEstablished;
@@ -333,6 +354,8 @@ bool IPCClient::media_disconnected(std::string_view session, std::uint64_t revis
     if (found == views_.end())
         return false;
     auto& view = found->second;
+    if (route_switch_pending(session))
+        return true;  // 原Peer迟到失联事实不终止正在切换的同一会话。
     if (view.recovering)
         return revision == view.media_revision && now >= view.recovery_started &&
                now - view.recovery_started < 15000;
@@ -351,6 +374,239 @@ bool IPCClient::media_disconnected(std::string_view session, std::uint64_t revis
     view.recovery_started = now;
     view.media_acked = false;
     view.phase = IPCPhase::Recovering;
+    return true;
+}
+// request_media_stop 原子封闭原Peer并等待实际资源租约回执；本地close不能解除停止屏障。
+bool IPCClient::request_media_stop(std::string_view session, std::uint64_t revision,
+                                   std::uint64_t now) {
+    const auto found = views_.find(std::string(session));
+    if (found == views_.end())
+        return false;
+    auto& view = found->second;
+    if (view.invite.route != "p2p" || revision != view.media_revision ||
+        revision >= 9007199254740991ULL || !view.media || view.stop_lease != 0 ||
+        view.stop_revision != 0 || view.stop_confirmed || view.track_pending ||
+        (!view.pending_token.empty() &&
+         !((view.phase == IPCPhase::Connecting && view.pending_method == "mediaOffer") ||
+           (view.phase == IPCPhase::WaitingEstablished && view.pending_method == "mediaState") ||
+           (view.media_failure_pending && view.pending_method == "mediaState" &&
+            view.pending_token == view.media_failure_token))) ||
+        !view.update_token.empty() || now < view.changed_at ||
+        (view.phase != IPCPhase::Negotiating && view.phase != IPCPhase::Connecting &&
+         view.phase != IPCPhase::WaitingEstablished && view.phase != IPCPhase::Active))
+        return false;
+    const auto lease = view.media->stop_lease();
+    if (lease == 0 || lease > 9007199254740991ULL ||
+        view.media->media_revision() != revision)
+        return false;  // 未适配端口无实际租约旁证时，不能宣称后继媒体可以安全开始。
+    if (!view.pending_token.empty()) {
+        if (!requests_.cancel_request({up_, view.pending_method, view.pending_token}, now))
+            return false;
+        view.pending_token.clear();
+        view.pending_method.clear();
+    }
+    view.media_failure_pending = view.media_failure_acked = false;
+    view.media_failure_token.clear();
+    view.media_failure_reason.clear();
+    view.media_failure_deadline = 0;
+    // 旧代次SDP关联立即失效；只有实际Stopped回执才能推进后续切换。
+    view.p2p_offer_token.clear();
+    view.p2p_answer_sdp.clear();
+    view.stop_lease = lease;
+    view.stop_revision = revision;
+    view.stop_confirmed = false;
+    view.phase = IPCPhase::Stopping;
+    view.changed_at = now;
+    view.media->close();
+    return true;
+}
+// media_stopped 只在浏览器租约表已释放对应资源后接受一次原腿确认。
+bool IPCClient::media_stopped(std::string_view session, std::uint64_t lease,
+                              std::uint64_t revision, std::uint64_t now) {
+    const auto found = views_.find(std::string(session));
+    if (found == views_.end())
+        return false;
+    auto& view = found->second;
+    if (view.phase != IPCPhase::Stopping || !view.media || view.stop_confirmed ||
+        lease == 0 || lease != view.stop_lease || revision != view.stop_revision ||
+        revision != view.media_revision || now < view.changed_at ||
+        now - view.changed_at >= 15000 || !view.media->stop_confirmed(lease, revision))
+        return false;
+    view.stop_confirmed = true;
+    if (!view.route_switch_id.empty()) {
+        Envelope fact;
+        const auto token = instance_ + "-route-stop-" + std::to_string(++serial_);
+        if (ipc_route_stop_command(token, std::string(session), view.route_switch_id,
+                                   view.stop_revision, fact) != WireResult::Ok) {
+            end(session, now);
+            return false;
+        }
+        view.route_stop_token = fact.token;
+        if (!send(view, std::move(fact), now)) {
+            end(session, now);
+            return false;
+        }
+        view.route_stop_fact_sent = true;
+    }
+    return true;
+}
+// media_failed 只报告当前P2P端点真实失败，保持原会话并等待平台切换或固定截止。
+bool IPCClient::media_failed(std::string_view session, std::uint64_t lease,
+                             std::uint64_t revision, std::string_view reason,
+                             std::uint64_t now) {
+    const auto found = views_.find(std::string(session));
+    if (found == views_.end())
+        return false;
+    auto& view = found->second;
+    if (view.media_failure_pending || view.media_failure_acked)
+        return view.media && view.media_failure_token.size() != 0 &&
+               view.media_failure_reason == reason && revision == view.media_revision &&
+               lease == view.media->stop_lease();
+    if (!view.route_switch_id.empty() || view.route_switch_completed ||
+        view.invite.route != "p2p" || revision != view.media_revision || !view.media ||
+        lease == 0 || lease != view.media->stop_lease() ||
+        revision != view.media->media_revision() ||
+        (view.phase != IPCPhase::Negotiating && view.phase != IPCPhase::Connecting &&
+         view.phase != IPCPhase::WaitingEstablished && view.phase != IPCPhase::Active))
+        return false;
+    if (now > (~std::uint64_t{0}) - 15000 || reason.empty() || reason.size() > 128 ||
+        std::any_of(reason.begin(), reason.end(),
+                    [](unsigned char ch) { return ch < 0x20U || ch == 0x7fU; }))
+        return false;
+    if (!view.pending_token.empty()) {
+        if ((view.pending_method != "mediaOffer" && view.pending_method != "mediaState") ||
+            !requests_.cancel_request({up_, view.pending_method, view.pending_token}, now))
+            return false;
+        view.pending_token.clear();
+        view.pending_method.clear();
+    }
+    if (!view.update_token.empty()) {
+        requests_.cancel_request({up_, "mediaUpdate", view.update_token}, now);
+        view.update_token.clear();
+        view.update_track.clear();
+        view.update_deferred_report.reset();
+        view.update_accepted = view.update_driver_pending = view.update_reported =
+            view.update_terminal = false;
+    }
+    if (!view.update_report_token.empty()) {
+        requests_.cancel_request({up_, "trackState", view.update_report_token}, now);
+        view.update_report_token.clear();
+    }
+    view.track_pending.reset();
+    view.p2p_offer_token.clear();
+    view.p2p_answer_sdp.clear();
+    Envelope command;
+    const auto token = instance_ + "-media-failed-" + std::to_string(++serial_);
+    if (ipc_media_failed_command(token, std::string(session), revision, reason, command) !=
+            WireResult::Ok) {
+        end(session, now);
+        return false;
+    }
+    view.media_failure_token = command.token;
+    view.media_failure_reason = std::string(reason);
+    view.media_failure_deadline = now + 15000;
+    view.media_failure_pending = true;
+    view.changed_at = now;
+    if (!send(view, std::move(command), now)) {
+        view.media_failure_pending = false;
+        view.media_failure_token.clear();
+        view.media_failure_reason.clear();
+        view.media_failure_deadline = 0;
+        end(session, now);
+        return false;
+    }
+    return true;
+}
+// begin_route_relay 只能在旧Peer真实停止及stop事实获ACK后新建原会话中继Peer。
+bool IPCClient::begin_route_relay(View& view, std::uint64_t now) {
+    if (!view.route_negotiate_notice || !view.route_stop_notice || !view.stop_confirmed ||
+        !view.route_stop_fact_acked || view.phase != IPCPhase::Stopping || !view.media ||
+        view.invite.route != "p2p" || view.media_revision != view.route_switch_revision ||
+        view.stop_revision != view.route_switch_revision ||
+        !view.media->stop_confirmed(view.stop_lease, view.stop_revision) ||
+        wall_high_water_ >= view.route_switch_expires_at)
+        return false;
+    view.media.reset();  // Stop事实已确认，释放旧Peer对象后才允许同session重新分配。
+    auto relay_invite = view.invite;
+    relay_invite.route = "relay";
+    relay_invite.ice_servers.clear();
+    relay_invite.media_revision = view.route_switch_target_revision;
+    relay_invite.track_states = view.track_states;
+    auto replacement = factory_.create();
+    if (!replacement || !replacement->begin(relay_invite) ||
+        replacement->media_revision() != view.route_switch_target_revision ||
+        replacement->stop_lease() == 0) {
+        if (replacement)
+            replacement->close();
+        end(view.invite.envelope.session, now);
+        return false;
+    }
+    view.invite = std::move(relay_invite);
+    view.media = std::move(replacement);
+    view.media_revision = view.route_switch_target_revision;
+    view.media_acked = false;
+    view.recovering = false;
+    view.p2p_offer_token.clear();
+    view.p2p_answer_sdp.clear();
+    view.stop_lease = 0;
+    view.stop_revision = 0;
+    view.stop_confirmed = false;
+    view.route_switch_completed = true;
+    view.phase = IPCPhase::Negotiating;
+    view.changed_at = now;
+    return true;
+}
+// handle_route_switch 对eventSeq重排只暂存同一switchId，不允许新媒体越过本端停止屏障。
+bool IPCClient::handle_route_switch(View& view, const IPCRouteSwitchNotice& notice,
+                                    std::uint64_t now) {
+    const auto session = view.invite.envelope.session;
+    if (notice.session != session)
+        return false;
+    if (view.route_switch_id.empty() && view.media_failure_deadline != 0 &&
+        now >= view.media_failure_deadline) {
+        end(session, now);
+        return false;
+    }
+    if (wall_high_water_ >= notice.expires_at) {
+        if (!view.route_switch_id.empty() && view.route_switch_id == notice.switch_id &&
+            !view.route_switch_completed)
+            end(session, now);
+        return false;
+    }
+    if (view.route_switch_id.empty()) {
+        if (view.invite.route != "p2p" || !view.media ||
+            view.media_revision != notice.previous_media_revision ||
+            (view.phase != IPCPhase::Negotiating && view.phase != IPCPhase::Connecting &&
+             view.phase != IPCPhase::WaitingEstablished && view.phase != IPCPhase::Active))
+            return false;
+        view.route_switch_id = notice.switch_id;
+        view.route_switch_revision = notice.previous_media_revision;
+        view.route_switch_target_revision = notice.media_revision;
+        view.route_switch_expires_at = notice.expires_at;
+    } else if (view.route_switch_id != notice.switch_id ||
+               view.route_switch_revision != notice.previous_media_revision ||
+               view.route_switch_target_revision != notice.media_revision ||
+               view.route_switch_expires_at != notice.expires_at) {
+        return false;
+    }
+    view.event_sequence = std::max(view.event_sequence, notice.event_sequence);
+    if (view.route_switch_completed)
+        return true;  // 同一事务重放只能确认已完成，不能重新创建Peer。
+    if (notice.stage == "stop") {
+        if (view.route_stop_notice)
+            return true;
+        view.route_stop_notice = true;
+        if (!request_media_stop(session, notice.previous_media_revision, now)) {
+            end(session, now);  // 已选路由不能安全停止时终止，不继续用P2P或伪造Stopped。
+            return true;
+        }
+        return true;
+    }
+    if (view.route_negotiate_notice)
+        return true;
+    view.route_negotiate_notice = true;
+    if (view.stop_confirmed && view.route_stop_fact_acked && !begin_route_relay(view, now))
+        return false;
     return true;
 }
 // end 先停止当前观看者再提交结束命令；等待期间其它观看者继续工作。
@@ -446,6 +702,27 @@ bool IPCClient::receive(std::string_view topic, std::string_view body, std::uint
     auto& view = found->second;
     if (view.phase == IPCPhase::Ended)
         return true;
+    if (message.method == "mediaUpdated") {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> data(
+            ur::device::parse_json(message.payload.c_str()), cJSON_Delete);
+        if (!data)
+            return false;
+        const bool route_switch = cJSON_GetObjectItemCaseSensitive(data.get(), "switchId") ||
+                                  cJSON_GetObjectItemCaseSensitive(data.get(), "stage") ||
+                                  cJSON_GetObjectItemCaseSensitive(data.get(), "previousRoute") ||
+                                  cJSON_GetObjectItemCaseSensitive(data.get(), "previousMediaRevision");
+        if (route_switch) {
+            IPCRouteSwitchNotice notice;
+            if (decode_ipc_route_switch(WireRoute::Signaling, message, notice) != WireResult::Ok)
+                return false;
+            return handle_route_switch(view, notice, now);
+        }
+    }
+    if (route_switch_pending(message.session) && message.method != "sessionEnded" &&
+        !(message.method == "requestAck" && message.token == view.route_stop_token) &&
+        !(message.method == "requestAck" && view.media_failure_pending &&
+          message.token == view.media_failure_token))
+        return false;  // stop事实及终态外的旧P2P事件不能越过原Peer关闭屏障。
     if (message.method == "sessionSnapshot") {
         if (!capability_.participant_roster_sync || view.phase != IPCPhase::Active ||
             message.token != view.sync_token || message.request || !message.code)
@@ -702,13 +979,13 @@ bool IPCClient::receive(std::string_view topic, std::string_view body, std::uint
     if (decode_voice_event(WireRoute::Signaling, body, event) != WireResult::Ok)
         return false;
     if (message.event_sequence) {
-        if (*message.event_sequence <= view.event_sequence)
-            return true;
         if (message.method == "sessionEnded") {
-            view.event_sequence = *message.event_sequence;
-            finish(view, now);
+            view.event_sequence = std::max(view.event_sequence, *message.event_sequence);
+            finish(view, now);  // 终态优先于乱序的媒体路由通知，迟到negotiate不能复活会话。
             return true;
         }
+        if (*message.event_sequence <= view.event_sequence)
+            return true;
         if (message.method != "sessionEstablished" || event.revision != view.media_revision ||
             view.phase != IPCPhase::WaitingEstablished || !view.media || !view.media->connected())
             return false;
@@ -718,15 +995,60 @@ bool IPCClient::receive(std::string_view topic, std::string_view body, std::uint
             view.phase = IPCPhase::Active;
         return true;
     }
+    if (message.method == "requestAck" && message.code && *message.code == 200 &&
+        view.invite.route == "p2p" && view.pending_method == "mediaOffer" &&
+        event.request_method == "mediaOffer" && event.state == "waitingPeer" &&
+        event.revision == view.media_revision) {
+        if (!requests_.acknowledge({message.token, message.session, "mediaOffer", *message.code, up_}, now))
+            return false;
+        view.pending_token.clear();
+        view.pending_method.clear();
+        return true; // 等待对端SDP，不把空answer当作媒体失败。
+    }
+    if (message.method == "mediaAnswer" && message.code && *message.code == 200 &&
+        view.invite.route == "p2p") {
+        // waitingPeer确认可能先于或晚于answer；两条路径均绑定同一个设备offer。
+        using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+        Json data(ur::device::parse_json(message.payload.c_str()), cJSON_Delete);
+        if (!same(data.get(), "route", "p2p") || view.p2p_offer_token.empty() ||
+            message.token != view.p2p_offer_token || event.revision != view.media_revision ||
+            !view.media)
+            return false;
+        if (!view.p2p_answer_sdp.empty())
+            return view.p2p_answer_sdp == event.answer_sdp;
+        if (view.phase != IPCPhase::Connecting)
+            return false;
+        if (!view.pending_token.empty()) {
+            if (view.pending_method != "mediaOffer" || view.pending_token != message.token ||
+                !requests_.acknowledge({message.token, message.session, "mediaOffer", *message.code, up_}, now))
+                return false;
+            view.pending_token.clear();
+            view.pending_method.clear();
+        }
+        if (!view.media->apply_answer(event.answer_sdp)) {
+            end(message.session, now);
+            return true;
+        }
+        view.p2p_answer_sdp = event.answer_sdp;
+        return true;
+    }
     const std::string method = message.method == "mediaAnswer"    ? "mediaOffer"
                                : message.method == "sessionEnded" ? "sessionEnd"
                                                                   : event.request_method;
+    const bool route_stop_ack = method == "mediaState" && view.phase == IPCPhase::Stopping &&
+                                view.route_stop_fact_sent && message.token == view.route_stop_token;
+    const bool media_failure_ack = method == "mediaState" && view.media_failure_pending &&
+                                   message.token == view.media_failure_token;
     // 媒体代次及成功结果须在消耗在途关联之前校验；错误代次不能吃掉合法应答。
     if (message.code && *message.code == 200 &&
         ((method == "mediaOffer" && event.revision != view.media_revision) ||
          (method == "mediaState" &&
-          (event.revision != view.media_revision ||
-           event.state != (view.phase == IPCPhase::Recovering ? "disconnected" : "connected")))))
+          (route_stop_ack
+               ? (event.revision != view.route_switch_revision || event.state != "stopped")
+               : media_failure_ack
+                     ? (event.revision != view.media_revision || event.state != "failed")
+                     : (event.revision != view.media_revision ||
+                        event.state != (view.phase == IPCPhase::Recovering ? "disconnected" : "connected"))))))
         return false;
     if (view.recovering && (now < view.recovery_started || now - view.recovery_started >= 15000)) {
         finish(view, now);
@@ -745,6 +1067,17 @@ bool IPCClient::receive(std::string_view topic, std::string_view body, std::uint
         if (!view.media || !view.media->apply_answer(event.answer_sdp))
             end(message.session, now);
     } else if (method == "mediaState") {
+        if (media_failure_ack) {
+            view.media_failure_pending = false;
+            view.media_failure_acked = true;
+            return true;  // 失败ACK只确认报告，保留原会话等待stop/negotiate通知。
+        }
+        if (route_stop_ack) {
+            view.route_stop_fact_acked = true;
+            if (view.route_negotiate_notice && !begin_route_relay(view, now))
+                end(message.session, now);
+            return true;
+        }
         if (view.phase == IPCPhase::Recovering) {
             // 原平台受理后才递增本端代次；驱动不得重新getUserMedia或恢复用户已停轨。
             if (!view.media || !view.media->begin_recovery(view.media_revision + 1)) {
@@ -831,6 +1164,20 @@ void IPCClient::tick(std::uint64_t now, std::uint64_t wall_ms) {
     wall_high_water_ = std::max(wall_high_water_, wall_ms);
     for (auto item = views_.begin(); item != views_.end();) {
         auto& view = item->second;
+        if (view.media_failure_deadline != 0 && view.route_switch_id.empty() &&
+            now >= view.media_failure_deadline && view.phase != IPCPhase::Ending &&
+            view.phase != IPCPhase::Ended) {
+            end(item->first, now);  // 失败报告未引出平台切换时有界终止原P2P会话。
+            ++item;
+            continue;
+        }
+        if (!view.route_switch_id.empty() && !view.route_switch_completed &&
+            wall_high_water_ >= view.route_switch_expires_at &&
+            view.phase != IPCPhase::Ending && view.phase != IPCPhase::Ended) {
+            end(item->first, now);  // 固定切换窗口耗尽时结束原腿，不能停留在无媒体的P2P状态。
+            ++item;
+            continue;
+        }
         if (view.recovering &&
             (now < view.recovery_started || now - view.recovery_started >= 15000)) {
             finish(view, now);
@@ -879,7 +1226,8 @@ void IPCClient::tick(std::uint64_t now, std::uint64_t wall_ms) {
         const bool inviting = view.phase == IPCPhase::Invited || view.phase == IPCPhase::Accepting;
         const bool media_phase = view.phase == IPCPhase::Negotiating ||
                                  view.phase == IPCPhase::Connecting ||
-                                 view.phase == IPCPhase::WaitingEstablished;
+                                 view.phase == IPCPhase::WaitingEstablished ||
+                                 view.phase == IPCPhase::Stopping;
         const auto deadline = media_phase ? 15000U : 30000U;
         if ((inviting && wall_ms >= view.invite.expires_at_ms) ||
             (view.phase != IPCPhase::Invited && view.phase != IPCPhase::Active &&

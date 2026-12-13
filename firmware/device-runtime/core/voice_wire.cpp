@@ -406,11 +406,17 @@ bool ack_fields(const cJSON* data, VoiceEvent& event) {
                 (string_field(result, "state", event.state) &&
                  (event.state == "cancelled" || event.state == "alreadyFinished")));
     }
+    if (event.request_method == "mediaOffer") {
+        std::string selected_route;
+        return uint_field(result, "mediaRevision", event.revision) &&
+               string_field(result, "state", event.state) && event.state == "waitingPeer" &&
+               string_field(result, "route", selected_route) && selected_route == "p2p";
+    }
     if (event.request_method == "mediaState")
         return uint_field(result, "mediaRevision", event.revision) &&
                string_field(result, "state", event.state) &&
                (event.state == "connected" || event.state == "disconnected" ||
-                event.state == "failed");
+                event.state == "failed" || event.state == "stopped");
     return false;
 }
 }  // namespace
@@ -594,12 +600,12 @@ WireResult create_voice_command(std::string token, const VoiceCapability& capabi
     return finish(std::move(token), {}, "sessionCreate", params.get(), out);
 }
 WireResult media_offer_command(std::string token, std::string session, std::string_view sdp,
-                               Envelope& out) {
-    return media_offer_command(std::move(token), std::move(session), sdp, 1, out);
+                               Envelope& out, std::string_view route) {
+    return media_offer_command(std::move(token), std::move(session), sdp, 1, out, route);
 }
 // media_offer_command 保留原首次协商入口；显式代次与下行解析共用浏览器安全整数边界。
 WireResult media_offer_command(std::string token, std::string session, std::string_view sdp,
-                               std::uint64_t revision, Envelope& out) {
+                               std::uint64_t revision, Envelope& out, std::string_view route) {
     out = {};
     if (revision == 0 || revision > 9007199254740991ULL || session.empty() ||
         sdp.size() < 8 || sdp.size() > 49152 || sdp.substr(0, 5) != "v=0\r\n" ||
@@ -609,7 +615,8 @@ WireResult media_offer_command(std::string token, std::string session, std::stri
     // 私有构造只接收已限界整数的十进制串，避免进入公共精确编码器前被cJSON的15位打印舍入。
     // 不是接受外部raw JSON；后续finish仍按公共信封解析、范围和重复键规则完整校验。
     const auto exact_revision = std::to_string(revision);
-    if (!params || !cJSON_AddRawToObject(params.get(), "mediaRevision", exact_revision.c_str()))
+    if (!params || !cJSON_AddRawToObject(params.get(), "mediaRevision", exact_revision.c_str()) ||
+        (!route.empty() && !cJSON_AddStringToObject(params.get(), "route", std::string(route).c_str())))
         return WireResult::Invalid;
     auto* media = cJSON_AddObjectToObject(params.get(), "webrtc");
     const std::string owned(sdp);
@@ -620,7 +627,7 @@ WireResult media_offer_command(std::string token, std::string session, std::stri
 }
 WireResult voice_control(std::string token, std::string session, std::string method, std::string id,
                          std::uint64_t revision, Envelope& out, std::uint32_t packet_sequence,
-                         VoiceTransport transport) {
+                         VoiceTransport transport, std::string_view route) {
     out = {};
     if (session.empty())
         return WireResult::Invalid;
@@ -650,7 +657,8 @@ WireResult voice_control(std::string token, std::string session, std::string met
         // 连通事实必须与Offer精确同代；同样只将已限界整数构造成JSON数字，不接受外部raw正文。
         const auto exact_revision = std::to_string(revision);
         if (!cJSON_AddRawToObject(params.get(), "mediaRevision", exact_revision.c_str()) ||
-            !cJSON_AddStringToObject(params.get(), "state", id.c_str()))
+            !cJSON_AddStringToObject(params.get(), "state", id.c_str()) ||
+            (!route.empty() && !cJSON_AddStringToObject(params.get(), "route", std::string(route).c_str())))
             return WireResult::Invalid;
     } else {
         const char* field = nullptr;

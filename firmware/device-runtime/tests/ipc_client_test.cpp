@@ -25,11 +25,15 @@ struct IPCMediaFacts {
     bool started = false;
     bool allow = true;
     int closed = 0;
+    int answers = 0;                           // 实际应用SDP的次数，重投不得重复调用驱动。
     int track_controls = 0;                    // 驱动执行次数，重复控制不得增加。
     std::vector<IPCQualityCommand> qualities;  // 实际接纳的质量命令，平台应答不等于已执行。
     bool quality_supported = true;             // 显式测试驱动；未适配生产端口默认拒绝。
     std::uint64_t recovery_revision = 0;       // 真实驱动收到的下一代请求，不重新创建采集。
     bool recovery_supported = true;            // 可控恢复拒绝路径，不代表硬件适配完成。
+    std::uint64_t stop_lease = 0;              // 本地媒体实例的实际租约票据。
+    std::uint64_t media_revision = 1;          // 本地媒体实例的代次。
+    bool stop_confirmed = false;               // 仅实际停止回执后变为true。
     IPCInvite invite;  // 记录驱动实际收到的授权轨，不能偷偷添加视频或省略扬声器。
 };
 // IPCFakeMedia 只按显式驱动事件变连通，不因SDP成功自行建立。
@@ -38,10 +42,14 @@ struct IPCFakeMedia final : IPCMediaPort {
     explicit IPCFakeMedia(std::shared_ptr<IPCMediaFacts> value) : facts(std::move(value)) {}
     bool begin(const IPCInvite& invite) override {
         facts->invite = invite;
+        facts->media_revision = invite.media_revision;
         facts->started = facts->allow;
         return facts->allow;
     }
-    bool apply_answer(std::string_view) override { return facts->allow; }
+    bool apply_answer(std::string_view) override {
+        ++facts->answers;
+        return facts->allow;
+    }
     bool connected() const override { return facts->connected; }
     bool begin_recovery(std::uint64_t revision) override {
         facts->recovery_revision = revision;
@@ -58,6 +66,12 @@ struct IPCFakeMedia final : IPCMediaPort {
         facts->qualities.push_back(command);
         return facts->allow;
     }
+    std::uint64_t stop_lease() const override { return facts->stop_lease; }
+    std::uint64_t media_revision() const override { return facts->media_revision; }
+    bool stop_confirmed(std::uint64_t lease, std::uint64_t revision) const override {
+        return facts->stop_confirmed && lease == facts->stop_lease &&
+               revision == facts->media_revision;
+    }
     void close() override {
         facts->started = facts->connected = false;
         ++facts->closed;
@@ -68,10 +82,13 @@ struct IPCFactory final : IPCMediaFactory {
     std::vector<std::shared_ptr<IPCMediaFacts>> facts;
     bool allow = true;
     bool talk_supported = false;  // 显式双向驱动许可，不从设备能力声明推断。
+    std::uint64_t next_stop_lease = 0;
     bool supports_talk() const override { return talk_supported; }
     std::unique_ptr<IPCMediaPort> create() override {
         auto value = std::make_shared<IPCMediaFacts>();
         value->allow = allow;
+        if (next_stop_lease != 0)
+            value->stop_lease = next_stop_lease++;
         facts.push_back(value);
         return std::make_unique<IPCFakeMedia>(value);
     }
@@ -95,6 +112,23 @@ Envelope ipc_invite(std::string session, bool consent = false) {
         (consent ? "accept" : "direct") +
         R"(","tracks":[{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})";
     return message;
+}
+// ipc_route_switch 构造原事件信封；switchId、双代次和固定截止均来自平台夹具。
+Envelope ipc_route_switch(std::string session, std::uint64_t sequence, std::string switch_id,
+                           std::string stage, std::uint64_t previous_revision,
+                           std::uint64_t revision, std::uint64_t expires_at = 1015000) {
+    Envelope event;
+    event.token = "switch-" + std::to_string(sequence);
+    event.method = "mediaUpdated";
+    event.session = std::move(session);
+    event.request = false;
+    event.event_sequence = sequence;
+    event.payload = "{\"switchId\":\"" + switch_id + "\",\"stage\":\"" + stage +
+                    "\",\"previousRoute\":\"p2p\",\"route\":\"relay\",\"previousMediaRevision\":" +
+                    std::to_string(previous_revision) + ",\"mediaRevision\":" +
+                    std::to_string(revision) + ",\"expiresAt\":" +
+                    std::to_string(expires_at) + "}";
+    return event;
 }
 // ipc_reply 关联原请求，不伪造当前会话或当前token。
 Envelope ipc_reply(const Envelope& command, std::string method, std::string payload) {
@@ -124,6 +158,69 @@ void ipc_accept_ack(IPCClient& client, IPCPublish& mqtt, IPCFactory& factory, st
     ASSERT_EQ(client.phase(session), IPCPhase::Negotiating);
     ASSERT_EQ(factory.facts.size(), count + 1);
 }
+// P2PAnswerRequiresOriginalOffer 验证等待对端后只能接受原offer的同代answer，重复投递不得重新安装。
+TEST(IPCClient, P2PAnswerRequiresOriginalOffer) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("p2p-answer");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ipc_accept_ack(client, mqtt, factory, "p2p-answer", &invitation);
+    ASSERT_TRUE(client.offer_ready("p2p-answer", "v=0\r\ns=device\r\n", 102));
+    const auto offer = mqtt.sent.back();
+    ASSERT_TRUE(client.receive("down", ipc_body(ipc_reply(offer, "requestAck",
+        R"({"requestMethod":"mediaOffer","result":{"state":"waitingPeer","mediaRevision":1,"route":"p2p"}})")), 103, 1000000));
+    const auto answer = ipc_reply(offer, "mediaAnswer",
+        R"({"mediaRevision":1,"route":"p2p","webrtc":{"iceMode":"complete","sdp":"v=0\r\ns=answer\r\n"}})");
+    factory.facts.back()->connected = true;
+    EXPECT_FALSE(client.media_connected("p2p-answer", 104, 1));
+    auto wrong = answer;
+    wrong.token = "different-offer";
+    EXPECT_FALSE(client.receive("down", ipc_body(wrong), 104, 1000000));
+    auto old_revision = answer;
+    old_revision.payload.replace(old_revision.payload.find("mediaRevision\":1"), 16, "mediaRevision\":2");
+    EXPECT_FALSE(client.receive("down", ipc_body(old_revision), 104, 1000000));
+    auto wrong_route = answer;
+    wrong_route.payload.replace(wrong_route.payload.find("\"route\":\"p2p\""), 13, "\"route\":\"relay\"");
+    EXPECT_FALSE(client.receive("down", ipc_body(wrong_route), 104, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 0);
+    ASSERT_TRUE(client.receive("down", ipc_body(answer), 105, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 1);
+    EXPECT_TRUE(client.receive("down", ipc_body(answer), 106, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 1);
+    auto changed = answer;
+    changed.payload.replace(changed.payload.find("s=answer"), 8, "s=other");
+    EXPECT_FALSE(client.receive("down", ipc_body(changed), 107, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 1);
+}
+
+// P2PAnswerBeforeWaitingAck 即使跨通道重排导致answer先到，也必须只安装一次原请求的结果。
+TEST(IPCClient, P2PAnswerBeforeWaitingAck) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("p2p-early-answer");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ipc_accept_ack(client, mqtt, factory, "p2p-early-answer", &invitation);
+    ASSERT_TRUE(client.offer_ready("p2p-early-answer", "v=0\r\ns=device\r\n", 102));
+    const auto offer = mqtt.sent.back();
+    const auto answer = ipc_reply(offer, "mediaAnswer",
+        R"({"mediaRevision":1,"route":"p2p","webrtc":{"iceMode":"complete","sdp":"v=0\r\ns=answer\r\n"}})");
+    ASSERT_TRUE(client.receive("down", ipc_body(answer), 103, 1000000));
+    EXPECT_TRUE(client.receive("down", ipc_body(answer), 104, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 1);
+    factory.facts.back()->connected = true;
+    EXPECT_TRUE(client.media_connected("p2p-early-answer", 105, 1));
+}
+
 // ipc_activate
 // 通过真实编码及全部ACK建立指定观看者，供源驱动失败与超时测试使用。
 void ipc_activate(IPCClient& client, IPCPublish& mqtt, IPCFactory& factory,
@@ -203,6 +300,399 @@ void ipc_recover(IPCClient& client, IPCPublish& mqtt, IPCFactory& factory) {
         206, 1000000));
     ASSERT_EQ(client.phase("a"), IPCPhase::Active);
 }
+// 路由切换先关闭原Peer；只有同session、同租约和同媒体代次的实际停止回执才能解除屏障。
+TEST(IPCClient, RouteReplacementWaitsForExactMediaStopConfirmation) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-change");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    const auto invite = mqtt.sent.back();
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(invite, "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    ASSERT_EQ(client.phase("route-change"), IPCPhase::Negotiating);
+    ASSERT_EQ(factory.facts.size(), 1U);
+    const auto lease = factory.facts.front()->stop_lease;
+    ASSERT_NE(lease, 0U);
+
+    ASSERT_TRUE(client.request_media_stop("route-change", 1, 102));
+    EXPECT_EQ(client.phase("route-change"), IPCPhase::Stopping);
+    EXPECT_EQ(factory.facts.front()->closed, 1);
+    EXPECT_FALSE(client.offer_ready("route-change", "v=0\r\ns=too-early\r\n", 103, 2));
+    EXPECT_FALSE(client.media_stopped("other-session", lease, 1, 104));
+    EXPECT_FALSE(client.media_stopped("route-change", lease + 1, 1, 104));
+    EXPECT_FALSE(client.media_stopped("route-change", lease, 2, 104));
+    EXPECT_FALSE(client.media_stopped("route-change", lease, 1, 104));
+
+    factory.facts.front()->stop_confirmed = true;
+    EXPECT_TRUE(client.media_stopped("route-change", lease, 1, 105));
+    EXPECT_FALSE(client.media_stopped("route-change", lease, 1, 106));
+    EXPECT_EQ(client.phase("route-change"), IPCPhase::Stopping);
+    EXPECT_FALSE(client.offer_ready("route-change", "v=0\\r\\ns=not-restarted\\r\\n", 107, 2));
+    EXPECT_EQ(factory.facts.size(), 1U);
+}
+
+// 设备offer仍在途时允许精确退休原请求，迟到ACK和answer不得重启旧媒体。
+TEST(IPCClient, RouteReplacementCancelsPendingP2POffer) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-pending-offer");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ipc_accept_ack(client, mqtt, factory, "route-pending-offer", &invitation);
+    ASSERT_TRUE(client.offer_ready("route-pending-offer", "v=0\r\ns=device\r\n", 102));
+    const auto offer = mqtt.sent.back();
+    const auto count = mqtt.sent.size();
+    ASSERT_TRUE(client.request_media_stop("route-pending-offer", 1, 103));
+    EXPECT_EQ(client.phase("route-pending-offer"), IPCPhase::Stopping);
+    client.tick(10103, 1000000);
+    EXPECT_EQ(mqtt.sent.size(), count);
+    EXPECT_FALSE(client.receive("down", ipc_body(ipc_reply(offer, "requestAck",
+        R"({"requestMethod":"mediaOffer","result":{"state":"waitingPeer","mediaRevision":1,"route":"p2p"}})")), 10104, 1000000));
+    EXPECT_FALSE(client.receive("down", ipc_body(ipc_reply(offer, "mediaAnswer",
+        R"({"mediaRevision":1,"route":"p2p","webrtc":{"iceMode":"complete","sdp":"v=0\r\ns=late\r\n"}})")), 10105, 1000000));
+    EXPECT_EQ(factory.facts.back()->answers, 0);
+    factory.facts.back()->stop_confirmed = true;
+    EXPECT_TRUE(client.media_stopped("route-pending-offer", 1, 1, 10106));
+}
+
+// 连通报告等待ACK时发生切换，旧状态请求与建立事件不能复活已停媒体。
+TEST(IPCClient, RouteReplacementCancelsPendingConnectedState) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-pending-state");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ipc_accept_ack(client, mqtt, factory, "route-pending-state", &invitation);
+    ASSERT_TRUE(client.offer_ready("route-pending-state", "v=0\r\ns=device\r\n", 102));
+    const auto offer = mqtt.sent.back();
+    ASSERT_TRUE(client.receive("down", ipc_body(ipc_reply(offer, "mediaAnswer",
+        R"({"mediaRevision":1,"route":"p2p","webrtc":{"iceMode":"complete","sdp":"v=0\r\ns=answer\r\n"}})")), 103, 1000000));
+    factory.facts.back()->connected = true;
+    ASSERT_TRUE(client.media_connected("route-pending-state", 104, 1));
+    const auto connected = mqtt.sent.back();
+    const auto count = mqtt.sent.size();
+    ASSERT_TRUE(client.request_media_stop("route-pending-state", 1, 105));
+    EXPECT_EQ(client.phase("route-pending-state"), IPCPhase::Stopping);
+    client.tick(10105, 1000000);
+    EXPECT_EQ(mqtt.sent.size(), count);
+    EXPECT_FALSE(client.receive("down", ipc_body(ipc_reply(connected, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"state":"connected","mediaRevision":1,"route":"p2p"}})")), 10106, 1000000));
+    Envelope established;
+    established.token = "old-established";
+    established.session = "route-pending-state";
+    established.method = "sessionEstablished";
+    established.request = false;
+    established.event_sequence = 2;
+    established.payload = R"({"state":"established","mediaRevision":1,"route":"p2p"})";
+    EXPECT_FALSE(client.receive("down", ipc_body(established), 10107, 1000000));
+    EXPECT_EQ(client.phase("route-pending-state"), IPCPhase::Stopping);
+    factory.facts.back()->stop_confirmed = true;
+    EXPECT_TRUE(client.media_stopped("route-pending-state", 1, 1, 10108));
+}
+
+// 停止证明超过原固定15秒阶段截止后不能解除屏障或复活终态。
+TEST(IPCClient, RouteReplacementLateStopConfirmationCannotReviveSession) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-timeout");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    const auto lease = factory.facts.front()->stop_lease;
+    ASSERT_TRUE(client.request_media_stop("route-timeout", 1, 102));
+    factory.facts.front()->stop_confirmed = true;
+    client.tick(15102, 1000000);
+    EXPECT_EQ(client.phase("route-timeout"), IPCPhase::Ended);
+    EXPECT_FALSE(client.media_stopped("route-timeout", lease, 1, 15103));
+    EXPECT_FALSE(client.offer_ready("route-timeout", "v=0\\r\\ns=late\\r\\n", 15104, 2));
+}
+
+// negotiate先于stop到达时只暂存同一switchId；本地Stopped和原事实ACK齐备后才创建relay代次。
+TEST(IPCClient, RouteSwitchWaitsForOriginalStopAndFactAcknowledgement) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-order");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    ASSERT_TRUE(client.media_failed("route-order", factory.facts[0]->stop_lease, 1,
+                                    "transportFailed", 102));
+    const auto failed_report = mqtt.sent.back();
+    EXPECT_EQ(failed_report.method, "mediaState");
+    EXPECT_EQ(failed_report.payload,
+              R"({"mediaRevision":1,"reason":"transportFailed","route":"p2p","state":"failed"})");
+    const auto failure_publish_count = mqtt.sent.size();
+    EXPECT_TRUE(client.media_failed("route-order", factory.facts[0]->stop_lease, 1,
+                                    "transportFailed", 103));
+    EXPECT_FALSE(client.media_failed("route-order", factory.facts[0]->stop_lease, 1,
+                                     "differentFailure", 103));
+    EXPECT_FALSE(client.media_failed("route-order", factory.facts[0]->stop_lease + 1, 1,
+                                     "transportFailed", 103));
+    EXPECT_EQ(mqtt.sent.size(), failure_publish_count);
+    auto negotiate = ipc_route_switch("route-order", 3, "switch-1", "negotiate", 1, 2);
+    ASSERT_TRUE(client.receive("down", ipc_body(negotiate), 102, 1000000));
+    EXPECT_EQ(client.phase("route-order"), IPCPhase::Negotiating);
+    ASSERT_EQ(factory.facts.size(), 1U);
+    EXPECT_EQ(factory.facts[0]->closed, 0);
+
+    auto stop = ipc_route_switch("route-order", 2, "switch-1", "stop", 1, 2);
+    ASSERT_TRUE(client.receive("down", ipc_body(stop), 103, 1000000));
+    EXPECT_EQ(client.phase("route-order"), IPCPhase::Stopping);
+    EXPECT_EQ(factory.facts[0]->closed, 1);
+    const auto late_failure_ack = ipc_reply(
+        failed_report, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"failed"}})");
+    EXPECT_FALSE(client.receive("down", ipc_body(late_failure_ack), 104, 1000000));
+    EXPECT_FALSE(client.offer_ready("route-order", "v=0\\r\\nold\\r\\n", 104, 2));
+    stop.event_sequence = 4;
+    stop.token = "stop-retry";
+    ASSERT_TRUE(client.receive("down", ipc_body(stop), 104, 1000000));
+    EXPECT_EQ(factory.facts.size(), 1U);
+    EXPECT_EQ(factory.facts[0]->closed, 1);
+
+    const auto lease = factory.facts[0]->stop_lease;
+    factory.facts[0]->stop_confirmed = true;
+    ASSERT_TRUE(client.media_stopped("route-order", lease, 1, 105));
+    ASSERT_EQ(mqtt.sent.back().method, "mediaState");
+    EXPECT_EQ(mqtt.sent.back().payload,
+              R"({"mediaRevision":1,"route":"p2p","state":"stopped","switchId":"switch-1"})");
+    EXPECT_EQ(factory.facts.size(), 1U);
+
+    const auto stop_report = mqtt.sent.back();
+    auto wrong_stop_ack = ipc_reply(
+        stop_report, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"connected"}})");
+    EXPECT_FALSE(client.receive("down", ipc_body(wrong_stop_ack), 106, 1000000));
+    EXPECT_EQ(factory.facts.size(), 1U);
+    wrong_stop_ack = ipc_reply(
+        stop_report, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"stopped"}})");
+    wrong_stop_ack.token = "wrong-switch-token";
+    EXPECT_FALSE(client.receive("down", ipc_body(wrong_stop_ack), 106, 1000000));
+    EXPECT_EQ(factory.facts.size(), 1U);
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(
+                    stop_report, "requestAck",
+                    R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"stopped"}})")),
+        106, 1000000));
+    ASSERT_EQ(factory.facts.size(), 2U);
+    EXPECT_EQ(factory.facts[1]->invite.envelope.session, "route-order");
+    EXPECT_EQ(factory.facts[1]->invite.route, "relay");
+    EXPECT_TRUE(factory.facts[1]->invite.ice_servers.empty());
+    EXPECT_EQ(client.media_revision("route-order"), 2U);
+    EXPECT_EQ(client.phase("route-order"), IPCPhase::Negotiating);
+    EXPECT_FALSE(client.media_failed("route-order", factory.facts[0]->stop_lease, 1,
+                                     "transportFailed", 521));
+    EXPECT_EQ(client.phase("route-order"), IPCPhase::Negotiating);
+    EXPECT_EQ(factory.facts.size(), 2U);
+
+    negotiate.event_sequence = 5;
+    negotiate.token = "negotiate-retry";
+    ASSERT_TRUE(client.receive("down", ipc_body(negotiate), 107, 1000000));
+    EXPECT_EQ(factory.facts.size(), 2U);
+    auto conflict = ipc_route_switch("route-order", 6, "switch-other", "negotiate", 1, 2);
+    EXPECT_FALSE(client.receive("down", ipc_body(conflict), 108, 1000000));
+    Envelope ended;
+    ended.token = "ended";
+    ended.method = "sessionEnded";
+    ended.session = "route-order";
+    ended.request = false;
+    ended.event_sequence = 4;  // 终态优先于已消费的更高路由事件水位。
+    ended.payload = R"({"state":"ended","reason":"mediaFailed"})";
+    ASSERT_TRUE(client.receive("down", ipc_body(ended), 109, 1000000));
+    EXPECT_EQ(client.phase("route-order"), IPCPhase::Ended);
+    EXPECT_TRUE(client.receive("down", ipc_body(negotiate), 110, 1000000));
+    EXPECT_EQ(factory.facts.size(), 2U);
+}
+
+// P2P失败ACK先于stop通知到达时仍等待同一切换事务，不直接结束或提前重建Peer。
+TEST(IPCClient, MediaFailureAckWaitsForPlatformStopAndNegotiate) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("failure-ack-first");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    ASSERT_TRUE(client.media_failed("failure-ack-first", 1, 1, "transportFailed", 102));
+    const auto failure = mqtt.sent.back();
+    EXPECT_FALSE(client.receive("down", ipc_body(ipc_reply(
+        failure, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"connected"}})")),
+        103, 1000000));
+    EXPECT_EQ(client.phase("failure-ack-first"), IPCPhase::Negotiating);
+    EXPECT_EQ(factory.facts.front()->closed, 0);
+    ASSERT_TRUE(client.receive("down", ipc_body(ipc_reply(
+        failure, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"failed"}})")),
+        104, 1000000));
+    EXPECT_EQ(client.phase("failure-ack-first"), IPCPhase::Negotiating);
+    EXPECT_EQ(factory.facts.size(), 1U);
+    EXPECT_EQ(factory.facts.front()->closed, 0);
+
+    auto stop = ipc_route_switch("failure-ack-first", 2, "switch-failure", "stop", 1, 2);
+    ASSERT_TRUE(client.receive("down", ipc_body(stop), 105, 1000000));
+    EXPECT_EQ(client.phase("failure-ack-first"), IPCPhase::Stopping);
+    factory.facts.front()->stop_confirmed = true;
+    ASSERT_TRUE(client.media_stopped("failure-ack-first", 1, 1, 106));
+    const auto stop_fact = mqtt.sent.back();
+    auto negotiate = ipc_route_switch("failure-ack-first", 3, "switch-failure", "negotiate", 1, 2);
+    ASSERT_TRUE(client.receive("down", ipc_body(negotiate), 107, 1000000));
+    EXPECT_EQ(factory.facts.size(), 1U) << "stop fact ACK仍是relay创建屏障";
+    ASSERT_TRUE(client.receive("down", ipc_body(ipc_reply(
+        stop_fact, "requestAck",
+        R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"stopped"}})")),
+        108, 1000000));
+    ASSERT_EQ(factory.facts.size(), 2U);
+    EXPECT_EQ(factory.facts.back()->invite.route, "relay");
+    EXPECT_EQ(client.media_revision("failure-ack-first"), 2U);
+}
+
+// 失败ACK获确认但平台没有启动路由切换时按原单调截止安全结束。
+TEST(IPCClient, MediaFailureWithoutSwitchTimesOutSafely) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("failure-timeout");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    ASSERT_TRUE(client.media_failed("failure-timeout", 1, 1, "transportFailed", 102));
+    const auto failed = mqtt.sent.back();
+    EXPECT_EQ(failed.method, "mediaState");
+    EXPECT_EQ(client.phase("failure-timeout"), IPCPhase::Negotiating);
+    client.tick(15102, 1000000);  // ACK和stop都未到，原固定报告窗口到期后安全结束。
+    EXPECT_EQ(client.phase("failure-timeout"), IPCPhase::Ending);
+    EXPECT_EQ(factory.facts.front()->closed, 1);
+    EXPECT_EQ(factory.facts.size(), 1U);
+}
+
+// 固定expiresAt耗尽后结束原腿；迟到negotiate或Stopped事实不能再建relay Peer。
+TEST(IPCClient, RouteSwitchExpiryEndsOriginalSessionWithoutRevival) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("route-expiry");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    auto stop = ipc_route_switch("route-expiry", 2, "switch-expiry", "stop", 1, 2, 1000100);
+    ASSERT_TRUE(client.receive("down", ipc_body(stop), 102, 1000000));
+    EXPECT_EQ(client.phase("route-expiry"), IPCPhase::Stopping);
+    client.tick(103, 1000100);
+    EXPECT_EQ(client.phase("route-expiry"), IPCPhase::Ending);
+    const auto allocations = factory.facts.size();
+    auto late = ipc_route_switch("route-expiry", 3, "switch-expiry", "negotiate", 1, 2, 1000100);
+    EXPECT_FALSE(client.receive("down", ipc_body(late), 104, 1000100));
+    EXPECT_FALSE(client.media_stopped("route-expiry", 1, 1, 105));
+    EXPECT_EQ(factory.facts.size(), allocations);
+    Envelope ended;
+    ended.token = "expired-ended";
+    ended.method = "sessionEnded";
+    ended.session = "route-expiry";
+    ended.request = false;
+    ended.event_sequence = 1;
+    ended.payload = R"({"state":"ended","reason":"networkTimeout"})";
+    ASSERT_TRUE(client.receive("down", ipc_body(ended), 106, 1000100));
+    EXPECT_EQ(client.phase("route-expiry"), IPCPhase::Ended);
+}
+
+// 未适配的媒体端口没有本地租约和停止证明，路由切换必须拒绝。
+TEST(IPCClient, RouteReplacementFailsClosedForUnadaptedMediaPort) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    IPCCapability capability;
+    capability.p2p = true;
+    IPCClient client(mqtt, factory, "up", "down", "instance", capability);
+    auto invitation = ipc_invite("legacy-port");
+    const std::string transport = R"("transport":"webrtc")";
+    invitation.payload.replace(invitation.payload.find(transport), transport.size(),
+                               transport + ",\"route\":\"p2p\"");
+    ASSERT_TRUE(client.receive("down", ipc_body(invitation), 100, 1000000));
+    ASSERT_TRUE(client.receive(
+        "down", ipc_body(ipc_reply(mqtt.sent.back(), "requestAck",
+                                   R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})")),
+        101, 1000000));
+    EXPECT_FALSE(client.request_media_stop("legacy-port", 1, 102));
+    EXPECT_EQ(client.phase("legacy-port"), IPCPhase::Negotiating);
+    EXPECT_EQ(factory.facts.front()->closed, 0);
+    EXPECT_FALSE(client.media_stopped("legacy-port", 0, 1, 103));
+}
+
+// Relay失败不进入P2P route-switch流程，交由原安全终止处理。
+TEST(IPCClient, RelayMediaFailureCannotStartP2PRouteSwitch) {
+    IPCPublish mqtt;
+    IPCFactory factory;
+    factory.next_stop_lease = 1;
+    IPCClient client(mqtt, factory, "up", "down", "instance", {});
+    ipc_accept_ack(client, mqtt, factory, "relay-failure");
+    EXPECT_FALSE(client.media_failed("relay-failure", factory.facts.front()->stop_lease, 1,
+                                     "transportFailed", 102));
+    EXPECT_EQ(client.phase("relay-failure"), IPCPhase::Negotiating);
+    EXPECT_TRUE(mqtt.sent.empty() || mqtt.sent.back().method == "sessionAccept");
+}
+
 // 单腿暂断不影响另一观看者；原失联重复不续期，不重新分配媒体、邀请或采集。
 TEST(IPCClient, PreviewRecoveryUsesOriginalPeerAndFencesOldRevision) {
     IPCPublish mqtt;

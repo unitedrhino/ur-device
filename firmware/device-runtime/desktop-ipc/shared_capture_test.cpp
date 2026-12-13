@@ -22,18 +22,19 @@ TEST(SharedCaptureTest, TalkStopMustActuallyCompleteBeforeHumanAccept) {
     peer->close();
     ASSERT_TRUE(factory.take_command());
     EXPECT_FALSE(human.available());
-    EXPECT_FALSE(factory.report_stopped("other-leg", "1"));
-    EXPECT_FALSE(factory.report_stopped("talk-leg", "2"));
-    ASSERT_TRUE(factory.report_stopped("talk-leg", "1"));
+    EXPECT_FALSE(factory.report_stopped("other-leg", "1", 1));
+    EXPECT_FALSE(factory.report_stopped("talk-leg", "2", 1));
+    EXPECT_FALSE(factory.report_stopped("talk-leg", "1", 2));
+    ASSERT_TRUE(factory.report_stopped("talk-leg", "1", 1));
     ASSERT_TRUE(human.prepare());
     auto second = factory.create();
     invite.envelope.session = "next-talk";
     EXPECT_FALSE(second->begin(invite));
-    EXPECT_FALSE(factory.report_stopped("talk-leg", "1"));
+    EXPECT_FALSE(factory.report_stopped("talk-leg", "1", 1));
     human.close();
     EXPECT_TRUE(second->begin(invite));
     second->close();
-    EXPECT_TRUE(factory.report_stopped("next-talk", "3"));
+    EXPECT_TRUE(factory.report_stopped("next-talk", "3", 1));
 }
 // 未证明共享的监听麦克风忙线拒绝，但纯视频观看不占用人际mic/speaker组。
 TEST(SharedCaptureTest, PreviewMicrophoneConflictsButPureVideoDoesNot) {
@@ -52,7 +53,7 @@ TEST(SharedCaptureTest, PreviewMicrophoneConflictsButPureVideoDoesNot) {
     EXPECT_TRUE(preview->begin(invite));
     human.close();
     preview->close();
-    EXPECT_TRUE(factory.report_stopped("view-leg", "2"));
+    EXPECT_TRUE(factory.report_stopped("view-leg", "2", 1));
 }
 // 本地意图只接受固定scope和原票据，不允许浏览器拼平台method或权限。
 TEST(SharedCaptureTest, StrictLocalHumanAndStoppedCallbacks) {
@@ -61,6 +62,9 @@ TEST(SharedCaptureTest, StrictLocalHumanAndStoppedCallbacks) {
     EXPECT_TRUE(decode_ipc_browser(
         R"({"kind":"callStopped","sessionId":"source-leg","releaseId":"1"})", request));
     EXPECT_TRUE(decode_ipc_browser(
+        R"({"kind":"ipcStopped","sessionId":"view-leg","releaseId":"2","mediaRevision":1})", request));
+    EXPECT_EQ(request.release_lease, 2U);
+    EXPECT_FALSE(decode_ipc_browser(
         R"({"kind":"ipcStopped","sessionId":"view-leg","releaseId":"2"})", request));
     EXPECT_FALSE(decode_ipc_browser(
         R"({"kind":"callAccept","sessionId":"source-leg","cameraId":"other"})", request));

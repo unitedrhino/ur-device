@@ -12,9 +12,11 @@ struct IPCBrowserRequest {
     std::string session;   // 独立观看会话，不能替代摄像头标识。
     std::string sdp;       // 当前Peer完整offer，仅ipcOffer有值。
     std::string token;     // 原轨/质量命令或Stopped原releaseId，不接受自由平台请求。
+    std::uint64_t release_lease = 0;  // IPC Stopped票据严格解析后的本地无符号租约。
     std::string track;     // 本地质量意图的原授权轨，核心再次检查归属。
     std::string profile;   // 本地质量意图的固定档位，不接受浏览器自报计划修订。
     std::string state;     // 已执行active/paused/stopped，失败用unknown。
+    std::string reason;    // IPC本地失败的固定原因码，不携带任意错误正文。
     bool success = false;  // 真实驱动完成结果，不从桥排队状态推断。
     bool enabled = false;  // privacyReport的原布尔意图，不借驱动成功字段表达物模型值。
     std::uint64_t media_revision = 1;  // IPC媒体驱动事实代次；旧桥省略只对应首次协商。
@@ -58,8 +60,12 @@ public:
                                bool connected, std::uint64_t now);
     // poll_connectivity 返回固定窗口已过的原会话；宿主须沿原client.end释放，不依赖网页定时器。
     std::vector<std::string> poll_connectivity(std::uint64_t now);
-    // report_stopped 收录原会话/租约实际停止，排队close不能释放HumanCall共用资源。
-    bool report_stopped(std::string_view session, std::string_view release_id);
+    // report_stopped 收录原session、租约和媒体代次的实际停止，旧确认不能解锁后续Peer。
+    bool report_stopped(std::string_view session, std::string_view release_id,
+                        std::uint64_t media_revision);
+    // report_failure 只认当前未停止Peer的真实本地租约及媒体代次。
+    bool report_failure(std::string_view session, std::string_view release_id,
+                        std::uint64_t media_revision) const;
     // take_command 由宿主逐条交给已鉴权的本地浏览器；空表示无待处理事实。
     std::optional<std::string> take_command();
     // failed 表示不可丢控制队列溢出，宿主须关闭全部会话和本地桥。
