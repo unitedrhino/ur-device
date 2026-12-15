@@ -14,7 +14,8 @@ LABEL org.opencontainers.image.title="XiaoZhi firmware builder" \
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /opt/xiaozhi-esp32
-COPY . .
+COPY watcher/ .
+COPY device-runtime/ /opt/device-runtime
 
 RUN chmod 0755 \
       docker/firmware-builder/entrypoint.sh \

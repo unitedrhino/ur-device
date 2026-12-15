@@ -13,6 +13,8 @@
  * 排列顺序：Impl（数据与声明）→ PeerMedia（媒体端口实现）→ Impl 方法定义。 */
 #include "ur_signaling_call.h"
 #include "ur_signaling_call_poll.h"
+#include "ur_signaling_call_p2p.h"
+#include "ur_signaling_call_sdp.h"
 #include "ur_signaling_pending_tombstones.h"
 
 #include "application.h"
@@ -195,6 +197,41 @@ public:
         std::memcpy(memory, data, len);
         data_ = static_cast<std::uint8_t*>(memory);
         size_ = len;
+        return true;
+    }
+    /* AssignValidatedP2POffer 在PSRAM中复制已校验offer并保留C字符串终止字节。 */
+    bool AssignValidatedP2POffer(std::string_view sdp, ur::device::call_sdp::MediaMode mode) {
+        Reset();
+        if (!ur::device::call_sdp::ValidateP2PRemoteOffer(sdp, mode))
+            return false;
+        void* memory = heap_caps_malloc(sdp.size() + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == nullptr)
+            return false;
+        if (!ur::device::call_sdp::CopyValidatedP2PRemoteOffer(
+                sdp, static_cast<char*>(memory), sdp.size() + 1)) {
+            heap_caps_free(memory);
+            return false;
+        }
+        data_ = static_cast<std::uint8_t*>(memory);
+        size_ = sdp.size();
+        return true;
+    }
+    /* AssignP2PLocalDescription 有界复制本地SDP并补齐libpeer H264 FU-A协商参数。 */
+    bool AssignP2PLocalDescription(const char* sdp, ur::device::call_sdp::MediaMode mode) {
+        Reset();
+        std::size_t output_size = 0;
+        if (!ur::device::call_p2p::P2PLocalDescriptionSize(sdp, mode, &output_size))
+            return false;
+        void* memory = heap_caps_malloc(output_size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == nullptr)
+            return false;
+        if (!ur::device::call_p2p::CopyP2PLocalDescription(
+                sdp, mode, static_cast<char*>(memory), output_size + 1, &output_size)) {
+            heap_caps_free(memory);
+            return false;
+        }
+        data_ = static_cast<std::uint8_t*>(memory);
+        size_ = output_size;
         return true;
     }
     /* Reset 立即释放 PSRAM；幂等。 */
@@ -470,6 +507,7 @@ class UrSignalingCall::Impl::PeerMedia final : public ur::device::CallMediaPort 
 public:
     /* PeerState 镜像 libpeer ICE 连接状态，供 connected() 查询。 */
     enum class PeerState { kIdle, kConnecting, kConnected, kFailed };
+    enum class P2PRole { kNone, kOfferer, kAnswerer };
 
     explicit PeerMedia(Impl& owner) : owner_(owner) {}
     ~PeerMedia() override { close(); }
@@ -545,6 +583,93 @@ public:
         if (udp_mode_)
             return true;
         return OpenPeer();
+    }
+    // configure_p2p_ice 在信令任务中保存获准的单个ICE URL；空字符串表示host-only。
+    bool configure_p2p_ice(std::string_view ice_server_url) override {
+        if (!engaged_ || pc_ != nullptr || udp_mode_ || p2p_role_ != P2PRole::kNone)
+            return false;
+        return p2p_ice_.Configure(ice_server_url);
+    }
+    // BeginP2POffer 按显式语音/视频模式，仅在上层接听授权后创建offer Peer。
+    bool BeginP2POffer(bool start_authorized, ur::device::CallP2PMode mode) {
+        if (!start_authorized || !engaged_ || owner_.voice_call_ != (mode == ur::device::CallP2PMode::Voice) ||
+            pc_ != nullptr || udp_mode_ || !p2p_ice_.configured() ||
+            p2p_role_ != P2PRole::kNone)
+            return false;
+        p2p_mode_ = mode;
+        p2p_role_ = P2PRole::kOfferer;
+        if (begin())
+            return true;
+        p2p_role_ = P2PRole::kNone;
+        return false;
+    }
+    // BeginP2PAnswer 按显式模式有界保存可信offer并创建answer Peer。
+    bool BeginP2PAnswer(bool start_authorized, ur::device::CallP2PMode mode,
+                        std::string_view remote_offer) {
+        if (!start_authorized || !engaged_ || owner_.voice_call_ != (mode == ur::device::CallP2PMode::Voice) ||
+            pc_ != nullptr || udp_mode_ || !p2p_ice_.configured() ||
+            p2p_role_ != P2PRole::kNone ||
+            !remote_offer_sdp_.AssignValidatedP2POffer(
+                remote_offer, mode == ur::device::CallP2PMode::Voice
+                                  ? ur::device::call_sdp::MediaMode::Voice
+                                  : ur::device::call_sdp::MediaMode::Video))
+            return false;
+        p2p_mode_ = mode;
+        p2p_role_ = P2PRole::kAnswerer;
+        if (begin())
+            return true;
+        p2p_role_ = P2PRole::kNone;
+        remote_offer_sdp_.Reset();
+        return false;
+    }
+    // begin_p2p 将共享媒体端口角色映射到PeerMedia专用入口，不接受未授权的提前启动。
+    bool begin_p2p(ur::device::CallP2PMode mode, ur::device::CallP2PRole role,
+                   ur::device::CallP2PStartAuthorization authorization,
+                   std::string_view remote_offer = {}) override {
+        if (authorization != ur::device::CallP2PStartAuthorization::AfterAccept)
+            return false;
+        if (role == ur::device::CallP2PRole::Offerer)
+            return remote_offer.empty() && BeginP2POffer(true, mode);
+        if (role == ur::device::CallP2PRole::Answerer)
+            return BeginP2PAnswer(true, mode, remote_offer);
+        return false;
+    }
+    // take_p2p_local_description 一次性导出本地offer或answer，调用者必须及时复制。
+    std::optional<std::string_view> take_p2p_local_description() override {
+        if (p2p_role_ == P2PRole::kNone || p2p_sdp_taken_ || p2p_local_sdp_.size() == 0)
+            return std::nullopt;
+        p2p_sdp_taken_ = true;
+        return std::string_view(reinterpret_cast<const char*>(p2p_local_sdp_.data()),
+                                p2p_local_sdp_.size());
+    }
+    // p2p_remote_offer_matches 对照本次PSRAM原文，避免共享状态机复制大SDP到内部SRAM。
+    bool p2p_remote_offer_matches(std::string_view remote_offer) const override {
+        return remote_offer_sdp_.size() == remote_offer.size() &&
+               std::memcmp(remote_offer_sdp_.data(), remote_offer.data(), remote_offer.size()) == 0;
+    }
+    // p2p_remote_answer_matches 对照PSRAM应答原文，重复answer不重复设置Peer。
+    bool p2p_remote_answer_matches(std::string_view remote_answer) const override {
+        return answer_sdp_.size() == remote_answer.size() &&
+               std::memcmp(answer_sdp_.data(), remote_answer.data(), remote_answer.size()) == 0;
+    }
+    // p2p_state 只把PeerConnection组合状态映射到共享接口，不推断候选已选或媒体已启动。
+    ur::device::CallP2PState p2p_state() const override {
+        if (!p2p_ice_.configured())
+            return ur::device::CallP2PState::Unavailable;
+        if (pc_ == nullptr)
+            return ur::device::CallP2PState::New;
+        static const ur::device::call_p2p::PeerApi api = {
+            peer_connection_set_remote_description, peer_connection_create_offer,
+            peer_connection_create_answer, peer_connection_get_state};
+        switch (ur::device::call_p2p::TransportState(pc_, api)) {
+            case PEER_CONNECTION_NEW: return ur::device::CallP2PState::New;
+            case PEER_CONNECTION_CHECKING: return ur::device::CallP2PState::Checking;
+            case PEER_CONNECTION_CONNECTED: return ur::device::CallP2PState::Connected;
+            case PEER_CONNECTION_DISCONNECTED: return ur::device::CallP2PState::Disconnected;
+            case PEER_CONNECTION_FAILED: return ur::device::CallP2PState::Failed;
+            case PEER_CONNECTION_CLOSED: return ur::device::CallP2PState::Closed;
+            default: return ur::device::CallP2PState::Failed;
+        }
     }
     // configure_udp_av 只接受本次本地接听后选择，旧WebRTC仍走原Peer。
     bool configure_udp_av(bool enabled) override {
@@ -803,11 +928,17 @@ public:
         engaged_ = false;
         offer_sdp_.Reset();
         answer_sdp_.Reset();
+        p2p_local_sdp_.Reset();
+        remote_offer_sdp_.Reset();
         offer_taken_ = false;
+        p2p_sdp_taken_ = false;
         if (pc_ != nullptr) {
             peer_connection_destroy(pc_);
             pc_ = nullptr;
         }
+        p2p_ice_.Clear();
+        p2p_role_ = P2PRole::kNone;
+        p2p_mode_ = ur::device::CallP2PMode::Video;
         downlink_.clear();
         decode_in_.clear();
         decode_in_.shrink_to_fit();
@@ -1621,12 +1752,16 @@ private:
             jpeg_output_->ProtectAudio();
 #endif
     }
-    /* OpenPeer 创建 Peer（STUN 与 aiVision 复用同一可达配置）并生成 offer。 */
+    /* OpenPeer 按当前角色创建WebRTC Peer；旧relay沿用既有STUN，P2P只用获准配置。 */
     bool OpenPeer() {
-        static const char* kStunUrls[] = {"stun:stun.miwifi.com:3478"};
+        static const char* kRelayStunUrl = "stun:stun.miwifi.com:3478";
         PeerConfiguration config = {};
-        for (std::size_t i = 0; i < sizeof(kStunUrls) / sizeof(kStunUrls[0]); ++i) {
-            config.ice_servers[i].urls = kStunUrls[i];
+        if (p2p_role_ == P2PRole::kNone) {
+            config.ice_servers[0].urls = kRelayStunUrl;
+        } else {
+            if (!p2p_ice_.configured())
+                return false;
+            config.ice_servers[0].urls = p2p_ice_.stun_url();  // nullptr表示明确host-only。
         }
         config.audio_codec = CODEC_OPUS;
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
@@ -1650,16 +1785,55 @@ private:
             return false;
         }
         peer_connection_oniceconnectionstatechange(pc_, &PeerMedia::OnIceState);
-        /* 上游 agent 候选同步收集，create_offer 返回完整 SDP（iceMode=complete 语义）。 */
-        const char* offer = peer_connection_create_offer(pc_);
-        if (offer == nullptr) {
+        const char* local_sdp = nullptr;
+        if (p2p_role_ != P2PRole::kNone) {
+            static const ur::device::call_p2p::PeerApi api = {
+                peer_connection_set_remote_description, peer_connection_create_offer,
+                peer_connection_create_answer, peer_connection_get_state};
+            const auto role = p2p_role_ == P2PRole::kAnswerer
+                                  ? ur::device::call_p2p::Role::Answerer
+                                  : ur::device::call_p2p::Role::Offerer;
+            const auto mode = p2p_mode_ == ur::device::CallP2PMode::Voice
+                                  ? ur::device::call_sdp::MediaMode::Voice
+                                  : ur::device::call_sdp::MediaMode::Video;
+            const auto* remote_data = remote_offer_sdp_.data();
+            const std::string_view remote_offer =
+                p2p_role_ == P2PRole::kAnswerer
+                    ? std::string_view(reinterpret_cast<const char*>(remote_data),
+                                        remote_offer_sdp_.size())
+                    : std::string_view();
+            const bool started = ur::device::call_p2p::BeginDescription(
+                pc_, mode, role, true, remote_offer, const_cast<char*>(
+                    reinterpret_cast<const char*>(remote_data)), remote_offer_sdp_.size() + 1,
+                api, &local_sdp);
+            if (!started) {
+                ESP_LOGE(kTag, "call P2P local description creation failed role=%d",
+                         static_cast<int>(p2p_role_));
+                close();
+                return false;
+            }
+            if (!p2p_local_sdp_.AssignP2PLocalDescription(local_sdp, mode)) {
+                ESP_LOGE(kTag, "call P2P local SDP is unterminated or allocation failed");
+                close();
+                return false;
+            }
+            p2p_sdp_taken_ = false;
+            ESP_LOGI(kTag, "call P2P local %s ready (%u bytes, stun=%s)",
+                     p2p_role_ == P2PRole::kOfferer ? "offer" : "answer",
+                     static_cast<unsigned>(p2p_local_sdp_.size()),
+                     p2p_ice_.stun_url() == nullptr ? "host-only" : "configured");
+            return true;
+        }
+        /* Relay offer保持原实现与默认STUN，完整候选由create_offer同步收集。 */
+        local_sdp = peer_connection_create_offer(pc_);
+        if (local_sdp == nullptr) {
             ESP_LOGE(kTag, "call create_offer failed");
             close();
             return false;
         }
-        const std::size_t offer_len = std::strlen(offer);
+        const std::size_t offer_len = std::strlen(local_sdp);
         /* offer SDP 可达数 KB，拷入 PSRAM，避免内部 SRAM 峰值被 SDP 吃掉。 */
-        if (!offer_sdp_.Assign(offer, offer_len)) {
+        if (!offer_sdp_.Assign(local_sdp, offer_len)) {
             ESP_LOGE(kTag, "call offer psram alloc failed (%d bytes)", static_cast<int>(offer_len));
             close();
             return false;
@@ -1860,9 +2034,15 @@ private:
     PeerState state_ = PeerState::kIdle;
     bool engaged_ = false;
     bool offer_taken_ = false;
-    /* offer_sdp_/answer_sdp_ 为 SDP 大缓冲（PSRAM），生命周期随本端口。 */
+    P2PRole p2p_role_ = P2PRole::kNone;  // 仅显式P2P begin入口设置。
+    ur::device::CallP2PMode p2p_mode_ = ur::device::CallP2PMode::Video;  // 仅本腿已校验模式。
+    bool p2p_sdp_taken_ = false;         // 本地P2P描述一次性交付状态。
+    ur::device::call_p2p::IceConfiguration p2p_ice_;  // URL字符串至少存活到Peer销毁。
+    /* Relay与P2P SDP大缓冲（PSRAM），生命周期随本端口。 */
     PsramBuffer offer_sdp_;
     PsramBuffer answer_sdp_;
+    PsramBuffer remote_offer_sdp_;
+    PsramBuffer p2p_local_sdp_;
     /* downlink_ 缓存下行 opus 帧（回调写入 PSRAM，poll 消费）。 */
     std::deque<PsramBuffer> downlink_;
 #if CONFIG_UR_CALL_AUDIO_TRACE
@@ -2339,6 +2519,8 @@ bool UrSignalingCall::Impl::EnsureLeg(std::uint64_t now, bool outgoing_voice) {
 #if CONFIG_UR_HUMAN_CALL_UDP_AV
     config.udp_av = true;
     config.udp_only = true;
+#else
+    config.p2p = true;
 #endif
     client_.reset(new (std::nothrow)
                       ur::device::HumanCallClient(*port_, *media_, identity_, instance_, config));
@@ -2738,7 +2920,8 @@ void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
     }
     const auto state = client_->state();
     if (state == ur::device::HumanCallState::Negotiating && !offer_sent_) {
-        const auto offer = media_->TakeOffer();
+        const auto offer = client_->p2p_offer_pending() ? media_->take_p2p_local_description()
+                                                       : media_->TakeOffer();
         if (offer.has_value()) {
             offer_sent_ = true;
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
