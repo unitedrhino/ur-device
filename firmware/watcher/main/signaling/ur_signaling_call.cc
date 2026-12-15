@@ -978,20 +978,10 @@ public:
         const auto receive_started = esp_timer_get_time();  // 首次空收包等待也占本轮预算。
         PollPeerOnce();
         if (peer_connection_get_state(pc_) == PEER_CONNECTION_CONNECTED) {
-            // 先领取突发中的控制包；编解码工作后置，采集预算仍覆盖同等长度的媒体突发。
-            // 已连接时由PollPeerOnce禁用短等待；所有排空尝试仍共用10ms预算。
-            for (int drain = 1; drain < 8 && state_ == PeerState::kConnected &&
-                                esp_timer_get_time() - receive_started < 10000; ++drain)
-                PollPeerOnce();
-            for (int frame = 0; frame < 8 && state_ == PeerState::kConnected; ++frame) {
-                // 编码之间继续排最多四包，避免音视频突发填满六包邮箱并挤掉STUN。
-                for (int drain = 0; drain < 4 && state_ == PeerState::kConnected; ++drain)
-                    PollPeerOnce();
-                PumpCapture();
-                PumpPlayback(4);
-            }
-            /* 下行解码器等 IDR 期间的 PLI 请求：libpeer 单线程模型内发送，
-             * 平台侧桥已装配设备 PLI → 浏览器 RequestKeyFrame 的转发。 */
+            /* 下行解码器等 IDR 期间的 PLI 请求必须紧跟首轮收包发出：
+             * 若排在音频泵之后，单轮 Poll 的采集/播放耗时会把关键帧请求延后，
+             * 远端重建编码器后仍可能在音频优先停显窗口内来不及出帧。
+             * libpeer 单线程模型内发送，平台侧桥转发到浏览器/对端关键帧请求。 */
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
             auto* renderer = ur::device::GetCallVideoRenderer();
             if (renderer != nullptr && renderer->TakeKeyframeRequest()) {
@@ -1006,6 +996,18 @@ public:
                 }
             }
 #endif
+            // 先领取突发中的控制包；编解码工作后置，采集预算仍覆盖同等长度的媒体突发。
+            // 已连接时由PollPeerOnce禁用短等待；所有排空尝试仍共用10ms预算。
+            for (int drain = 1; drain < 8 && state_ == PeerState::kConnected &&
+                                esp_timer_get_time() - receive_started < 10000; ++drain)
+                PollPeerOnce();
+            for (int frame = 0; frame < 8 && state_ == PeerState::kConnected; ++frame) {
+                // 编码之间继续排最多四包，避免音视频突发填满六包邮箱并挤掉STUN。
+                for (int drain = 0; drain < 4 && state_ == PeerState::kConnected; ++drain)
+                    PollPeerOnce();
+                PumpCapture();
+                PumpPlayback(4);
+            }
         }
         PumpPlayback(8);
 #if CONFIG_UR_AI_SIGNALING_H264_UPLINK
