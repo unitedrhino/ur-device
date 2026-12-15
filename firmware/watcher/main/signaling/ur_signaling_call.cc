@@ -401,6 +401,11 @@ private:
     std::atomic<bool> remote_video_disabled_{false};   // 连续慢帧或音频缺帧后本次通话永久停显。
     std::atomic<std::uint64_t> remote_frame_at_{0};    // 最近交给UI的新帧，用于500ms过期清屏。
     ur::device::RemoteVideoGate remote_video_gate_;    // 解码线程内使用；启动线程前重置。
+    /* 渲染器错峰启动前缓存最近参数集与IDR：首帧常早于+2s到达，
+     * 缓存后在 Start 时回放，避免只能等待 PLI 触发对端重建。 */
+    PsramBuffer renderer_pending_sps_;
+    PsramBuffer renderer_pending_pps_;
+    PsramBuffer renderer_pending_idr_;
     std::uint64_t media_started_at_ = 0;               // 音频预热窗口起点，避免刚接通误停显。
     std::uint64_t audio_capture_at_ = 0;               // 最近成功发送的麦克风帧，信令任务内更新。
     /* 下行解码器延后启动时刻：先让相机上行完成首批 SPI DMA 分配。 */
@@ -1879,7 +1884,31 @@ private:
     static void OnVideoTrack(uint8_t* data, size_t size, void* userdata) {
         auto* self = static_cast<PeerMedia*>(userdata);
         if (data == nullptr || size == 0 || !self->owner_.remote_video_selected_ ||
-            self->owner_.remote_video_disabled_.load() || !self->owner_.renderer_started_) {
+            self->owner_.remote_video_disabled_.load()) {
+            return;
+        }
+        if (!self->owner_.renderer_started_) {
+            /* 仅缓存 SPS/PPS/IDR，P 帧在等 IDR 期间无意义；渲染器未安排启动
+             * （如语音通话或旧路径）时不缓存。 */
+            if (self->owner_.renderer_start_at_ == 0 || size > 65536) {
+                return;
+            }
+            int type = -1;
+            if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
+                type = data[3] & 0x1F;
+            } else if (size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
+                       data[3] == 1) {
+                type = data[4] & 0x1F;
+            }
+            if (type == 7) {
+                /* 新参数集意味着新序列，旧 IDR 不再匹配。 */
+                self->owner_.renderer_pending_sps_.Assign(data, size);
+                self->owner_.renderer_pending_idr_.Reset();
+            } else if (type == 8) {
+                self->owner_.renderer_pending_pps_.Assign(data, size);
+            } else if (type == 5) {
+                self->owner_.renderer_pending_idr_.Assign(data, size);
+            }
             return;
         }
         auto* renderer = ur::device::GetCallVideoRenderer();
@@ -3075,6 +3104,9 @@ void UrSignalingCall::Impl::StartMedia() {
         }
     } else if (!voice_call_)
         StartVideoUplink();
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
     renderer_start_at_ = !voice_call_ && !(media_ && media_->IsUDP()) && remote_video_selected_
                              ? media_started_at_ + 2000
                              : 0;
@@ -3153,9 +3185,27 @@ void UrSignalingCall::Impl::StartRenderer() {
             if (!remote_video_gate_.completed(esp_timer_get_time() / 1000, elapsed_ms))
                 remote_video_disabled_.store(true);
         });
+    if (renderer_started_) {
+        /* Start 已置等 IDR 态，按解码顺序回放启动前缓存的首个可解码单元。 */
+        if (renderer_pending_sps_.size() > 0) {
+            renderer->OnNalu(renderer_pending_sps_.data(), renderer_pending_sps_.size());
+        }
+        if (renderer_pending_pps_.size() > 0) {
+            renderer->OnNalu(renderer_pending_pps_.data(), renderer_pending_pps_.size());
+        }
+        if (renderer_pending_idr_.size() > 0) {
+            renderer->OnNalu(renderer_pending_idr_.data(), renderer_pending_idr_.size());
+        }
+    }
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
 }
 
 void UrSignalingCall::Impl::StopRenderer() {
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
     if (!renderer_started_) {
         return;
     }
