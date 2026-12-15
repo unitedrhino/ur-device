@@ -49,6 +49,18 @@ TEST(VoiceWire, HumanRemoteVideoRequiresExplicitHardwareCapability) {
   ASSERT_EQ(capability_command("receive", capability, command, &profile),
             WireResult::Ok);
   EXPECT_NE(command.payload.find("videoReceive"), std::string::npos);
+  EXPECT_EQ(command.payload.find(R"("routes")"), std::string::npos);
+  capability.human_voice_call = true;
+  capability.human_call_p2p = true;
+  ASSERT_EQ(capability_command("p2p", capability, command, &profile),
+            WireResult::Ok);
+  EXPECT_NE(command.payload.find(R"("routes":["auto","p2p","relay"])"),
+            std::string::npos);
+  EXPECT_NE(command.payload.find(R"("roles":["offerer","answerer"])"),
+            std::string::npos);
+  EXPECT_NE(command.payload.find(R"("ice":true)"), std::string::npos);
+  EXPECT_NE(command.payload.find(R"("iceModes":["hostOnly","stunOnly"])"),
+            std::string::npos);
   capability.human_call = false;
   EXPECT_EQ(capability_command("invalid", capability, command, &profile),
             WireResult::Invalid);

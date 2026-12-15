@@ -274,6 +274,9 @@ ur::device::VoiceCapability SignalingProtocol::BuildCapability() const {
         capability.human_voice_call = true;
 #if CONFIG_UR_HUMAN_CALL_UDP_AV
         capability.human_udp_av = true;
+#else
+        /* 共享连接按 UrSignalingCall 的 config.p2p 声明 P2P 能力，平台据此放行 route=p2p。 */
+        capability.human_call_p2p = true;
 #endif
         /* UDP AV 同样具备 JPEG 解码与屏幕渲染路径；声明接收能力后，平台会在
          * 网页视频通话邀请中加入 video-in，设备再按本次授权接收网页画面。 */
