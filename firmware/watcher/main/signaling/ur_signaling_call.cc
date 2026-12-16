@@ -403,6 +403,7 @@ private:
     std::atomic<bool> remote_video_disabled_{false};   // 连续慢帧或音频缺帧后本次通话永久停显。
     std::atomic<std::uint64_t> remote_frame_at_{0};    // 最近交给UI的新帧，用于500ms过期清屏。
     std::atomic<bool> remote_frame_seen_{false};       // 本次通话是否已呈现过远端真实帧。
+    std::atomic<std::uint64_t> first_frame_at_{0};      // 首帧解码回调时刻，给UI留出真实呈现窗口。
     std::atomic<int> renderer_rx_logs_{0};             // 下行视频NALU取证日志节流计数。
     std::uint64_t renderer_started_at_ = 0;            // 渲染器实际启动时刻，用于首帧观察宽限。
     ur::device::RemoteVideoGate remote_video_gate_;    // 解码线程内使用；启动线程前重置。
@@ -2473,15 +2474,21 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
      * 120ms 音频采集抖动就永久停显，会双向都黑屏；仅在尚未呈现任何远端帧时
      * 给 PLI/IDR 一个有限窗口，呈现后立即恢复音频优先停显。 */
     const auto media_now = static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
+    // 首帧前保留宽限（含渲染器尚未启动期），避免中继PLI重建或首帧解码瞬时资源波动先停显；
+    // 首帧回调后再给UI一个固定呈现窗口，确保音频优先停显前至少有真实远端帧上屏。
     const bool first_frame_grace =
-        media_active_ && renderer_started_ && !remote_frame_seen_.load() &&
-        renderer_started_at_ != 0 && media_now < renderer_started_at_ + 4000;
+        media_active_ && !remote_frame_seen_.load() &&
+        (renderer_started_at_ == 0 || media_now < renderer_started_at_ + 10000);
+    const auto first_frame_at = first_frame_at_.load();
+    const bool first_frame_present_grace =
+        first_frame_at != 0 && media_now < first_frame_at + 200;
+    const bool hide_deferred = first_frame_grace || first_frame_present_grace;
     // UDP AV 的 JPEG 解码器自带独立慢帧门；音频采集窗口只约束共享CPU的WebRTC渲染器，
     // 避免UDP音频启动爬坡把本地屏幕误停显。
     if (media_active_ && media_ && !media_->IsUDP()) {
         const auto audio_frames = media_->AudioUpFrames();
         if (audio_capture_gate_.overloaded(media_now, audio_frames, mic_paused_) &&
-            !first_frame_grace && !remote_video_disabled_.exchange(true))
+            !hide_deferred && !remote_video_disabled_.exchange(true))
             ESP_LOGW(kTag, "remote video disabled audio gate frames=%u", audio_frames);
     }
 #if CONFIG_UR_AI_SIGNALING_H264_UPLINK
@@ -2489,9 +2496,10 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
         video_->PrioritizeAudio();
 #endif
     if (media_active_ && renderer_started_) {
-        if ((!mic_paused_ && media_now > media_started_at_ + 3000 &&
-             media_now > audio_capture_at_ + 120 && !first_frame_grace) ||
-            heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192)
+        if (!hide_deferred &&
+            ((!mic_paused_ && media_now > media_started_at_ + 3000 &&
+              media_now > audio_capture_at_ + 120) ||
+             heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192))
             remote_video_disabled_.store(true);  // 音频先行，收画面不能阻塞麦克风采集。
         auto last_frame = remote_frame_at_.load();
         if (remote_video_disabled_.load()) {
@@ -3148,6 +3156,7 @@ void UrSignalingCall::Impl::StartMedia() {
     media_started_at_ = audio_capture_at_ = esp_timer_get_time() / 1000;
     remote_video_disabled_.store(false);
     remote_frame_seen_.store(false);
+    first_frame_at_.store(0);
     renderer_rx_logs_.store(0);
     renderer_started_at_ = 0;
     audio_capture_gate_ = {};
@@ -3242,10 +3251,12 @@ void UrSignalingCall::Impl::StartRenderer() {
                 return;
             const auto started = esp_timer_get_time();
             FireRemoteFrame(rgb565, width, height);
-            remote_frame_seen_.store(true);
+            const auto frame_now = esp_timer_get_time() / 1000;
+            if (!remote_frame_seen_.exchange(true))
+                first_frame_at_.store(frame_now);
             const auto elapsed_ms =
                 (esp_timer_get_time() - started + renderer->LastFrameProcessingUs()) / 1000;
-            remote_frame_at_.store(esp_timer_get_time() / 1000);
+            remote_frame_at_.store(frame_now);
             if (!remote_video_gate_.completed(esp_timer_get_time() / 1000, elapsed_ms))
                 remote_video_disabled_.store(true);
         });
