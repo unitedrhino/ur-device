@@ -51,9 +51,8 @@ void stun_msg_create(StunMessage* msg, uint16_t type) {
   header->type = htons(type);
   header->length = 0;
   header->magic_cookie = htonl(MAGIC_COOKIE);
-  header->transaction_id[0] = htonl(CRC32_TABLE[1]);
-  header->transaction_id[1] = htonl(CRC32_TABLE[2]);
-  header->transaction_id[2] = htonl(CRC32_TABLE[3]);
+  /* 交易ID每次随机，TURN/STUN响应按交易ID精确关联，不能复用固定常量。 */
+  utils_random_bytes(header->transaction_id, sizeof(header->transaction_id));
   msg->size = sizeof(StunHeader);
 }
 
@@ -143,12 +142,10 @@ void stun_parse_msg_buf(StunMessage* msg) {
     msg->stunclass = STUN_CLASS_REQUEST;
   }
 
-  msg->stunmethod = ntohs(header->type) & 0x0FFF;
-  if ((msg->stunmethod & STUN_METHOD_ALLOCATE) == STUN_METHOD_ALLOCATE) {
-    msg->stunmethod = STUN_METHOD_ALLOCATE;
-  } else if ((msg->stunmethod & STUN_METHOD_BINDING) == STUN_METHOD_BINDING) {
-    msg->stunmethod = STUN_METHOD_BINDING;
-  }
+  /* RFC5389 类型字段把方法位拆在class位两侧，按位重组后才能正确识别TURN方法。 */
+  const uint16_t raw_type = ntohs(header->type);
+  msg->stunmethod = (uint16_t)((raw_type & 0x000F) | ((raw_type & 0x00E0) >> 1) |
+                               ((raw_type & 0x3E00) >> 2));
 
   while (pos < length) {
     StunAttribute* attr = (StunAttribute*)(msg->buf + pos);
@@ -160,10 +157,17 @@ void stun_parse_msg_buf(StunMessage* msg) {
       case STUN_ATTR_TYPE_MAPPED_ADDRESS:
         stun_get_mapped_address(attr->value, mask, &msg->mapped_addr);
         break;
-      case STUN_ATTR_TYPE_USERNAME:
+      case STUN_ATTR_TYPE_USERNAME: {
+        const size_t copy_len = ntohs(attr->length) < sizeof(msg->username) - 1 ? ntohs(attr->length) : sizeof(msg->username) - 1;
         memset(msg->username, 0, sizeof(msg->username));
-        memcpy(msg->username, attr->value, ntohs(attr->length));
-        // LOGD("length = %d, Username %s", ntohs(attr->length), msg->username);
+        memcpy(msg->username, attr->value, copy_len);
+        break;
+      }
+      case STUN_ATTR_TYPE_ERROR_CODE:
+        if (ntohs(attr->length) >= 4) {
+          const uint8_t* value = (const uint8_t*)attr->value;
+          msg->error_code = (uint16_t)((value[2] & 0x07) * 100 + value[3]);
+        }
         break;
       case STUN_ATTR_TYPE_MESSAGE_INTEGRITY:
         memcpy(msg->message_integrity, attr->value, ntohs(attr->length));
@@ -176,22 +180,37 @@ void stun_parse_msg_buf(StunMessage* msg) {
 
         break;
       case STUN_ATTR_TYPE_LIFETIME:
+        if (ntohs(attr->length) >= 4) {
+          uint32_t lifetime = 0;
+          memcpy(&lifetime, attr->value, sizeof(lifetime));
+          msg->lifetime = ntohl(lifetime);
+        }
         break;
-      case STUN_ATTR_TYPE_REALM:
+      case STUN_ATTR_TYPE_REALM: {
+        const size_t copy_len = ntohs(attr->length) < sizeof(msg->realm) - 1 ? ntohs(attr->length) : sizeof(msg->realm) - 1;
         memset(msg->realm, 0, sizeof(msg->realm));
-        memcpy(msg->realm, attr->value, ntohs(attr->length));
-        LOGD("Realm %s", msg->realm);
+        memcpy(msg->realm, attr->value, copy_len);
         break;
-      case STUN_ATTR_TYPE_NONCE:
+      }
+      case STUN_ATTR_TYPE_NONCE: {
+        const size_t copy_len = ntohs(attr->length) < sizeof(msg->nonce) - 1 ? ntohs(attr->length) : sizeof(msg->nonce) - 1;
         memset(msg->nonce, 0, sizeof(msg->nonce));
-        memcpy(msg->nonce, attr->value, ntohs(attr->length));
-        LOGD("Nonce %s", msg->nonce);
+        memcpy(msg->nonce, attr->value, copy_len);
+        break;
+      }
+      case STUN_ATTR_TYPE_CHANNEL_NUMBER:
+      case STUN_ATTR_TYPE_DATA:
+      case STUN_ATTR_TYPE_REQUESTED_TRANSPORT:
         break;
       case STUN_ATTR_TYPE_XOR_RELAYED_ADDRESS:
         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
         memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
-        LOGD("XOR Relayed Address");
         stun_get_mapped_address(attr->value, mask, &msg->relayed_addr);
+        break;
+      case STUN_ATTR_TYPE_XOR_PEER_ADDRESS:
+        *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
+        memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
+        stun_get_mapped_address(attr->value, mask, &msg->peer_addr);
         break;
       case STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS:
         *((uint32_t*)mask) = htonl(MAGIC_COOKIE);
@@ -234,29 +253,40 @@ void stun_calculate_fingerprint(char* buf, size_t len, uint32_t* fingerprint) {
 
 int stun_msg_write_attr(StunMessage* msg, StunAttrType type, uint16_t length, char* value) {
   StunHeader* header = (StunHeader*)msg->buf;
+  const size_t padded = (size_t)4 * (((size_t)length + 3) / 4);
+  if (msg->size + sizeof(StunAttribute) + padded > sizeof(msg->buf))
+    return -1;
 
   StunAttribute* stun_attr = (StunAttribute*)(msg->buf + msg->size);
-
   stun_attr->type = htons(type);
   stun_attr->length = htons(length);
-  if (value)
+  if (value && length > 0)
     memcpy(stun_attr->value, value, length);
+  if (padded > length)
+    memset(stun_attr->value + length, 0, padded - length);
 
-  length = 4 * ((length + 3) / 4);
-  header->length = htons(ntohs(header->length) + sizeof(StunAttribute) + length);
-
-  msg->size += length + sizeof(StunAttribute);
+  header->length = htons(ntohs(header->length) + sizeof(StunAttribute) + padded);
+  msg->size += padded + sizeof(StunAttribute);
 
   switch (type) {
-    case STUN_ATTR_TYPE_REALM:
-      memcpy(msg->realm, value, length);
+    case STUN_ATTR_TYPE_REALM: {
+      const size_t copy_len = length < sizeof(msg->realm) - 1 ? length : sizeof(msg->realm) - 1;
+      if (value) memcpy(msg->realm, value, copy_len);
+      msg->realm[copy_len] = '\0';
       break;
-    case STUN_ATTR_TYPE_NONCE:
-      memcpy(msg->nonce, value, length);
+    }
+    case STUN_ATTR_TYPE_NONCE: {
+      const size_t copy_len = length < sizeof(msg->nonce) - 1 ? length : sizeof(msg->nonce) - 1;
+      if (value) memcpy(msg->nonce, value, copy_len);
+      msg->nonce[copy_len] = '\0';
       break;
-    case STUN_ATTR_TYPE_USERNAME:
-      memcpy(msg->username, value, length);
+    }
+    case STUN_ATTR_TYPE_USERNAME: {
+      const size_t copy_len = length < sizeof(msg->username) - 1 ? length : sizeof(msg->username) - 1;
+      if (value) memcpy(msg->username, value, copy_len);
+      msg->username[copy_len] = '\0';
       break;
+    }
     default:
       break;
   }

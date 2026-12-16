@@ -285,14 +285,17 @@ inline bool CopyValidatedP2PRemoteOffer(std::string_view sdp, char *output,
   return true;
 }
 
-/* ValidateP2PIceServerUrl 只接受 agent_gather_candidate 可识别的STUN
- * IPv4/域名:端口URL。
- * TURN虽被其旧代码分支识别，但未实现本功能要求的完整中继，故一律拒绝。 */
+/* ValidateP2PIceServerUrl 只接受 agent_gather_candidate 可识别的STUN/TURN
+ * IPv4/域名:端口URL；UDP TURN 不含查询参数，TLS TURN 不由此设备栈使用。 */
 inline bool ValidateP2PIceServerUrl(std::string_view url) {
-  constexpr std::string_view prefix = "stun:";
-  if (url.size() <= prefix.size() || url.substr(0, prefix.size()) != prefix ||
+  constexpr std::string_view stun_prefix = "stun:";
+  constexpr std::string_view turn_prefix = "turn:";
+  const bool is_stun = url.size() > stun_prefix.size() && url.substr(0, stun_prefix.size()) == stun_prefix;
+  const bool is_turn = url.size() > turn_prefix.size() && url.substr(0, turn_prefix.size()) == turn_prefix;
+  if ((!is_stun && !is_turn) ||
       url.find_first_of("/?#@[]") != std::string_view::npos)
     return false;
+  const std::string_view prefix = is_turn ? turn_prefix : stun_prefix;
   const auto colon = url.find(':', prefix.size());
   if (colon == std::string_view::npos || colon == prefix.size() ||
       colon + 1 == url.size())

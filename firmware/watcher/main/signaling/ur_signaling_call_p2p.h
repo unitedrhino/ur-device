@@ -14,12 +14,13 @@ namespace ur::device::call_p2p {
 
 enum class Role { Offerer, Answerer };
 
-/* IceConfiguration 持有本次授权STUN URL，保证PeerConfiguration借用指针的整个Peer生命周期有效。
- * 空URL表示host-only；TURN、STUNS、IPv6及libpeer不支持的URL拒绝配置。 */
+/* IceConfiguration 持有本次授权ICE URL及TURN短期凭据，保证PeerConfiguration借用指针的整个Peer生命周期有效。
+ * 空STUN URL表示host-only；TURN-only使用单个turn: UDP URL及会话级用户名/凭据。 */
 class IceConfiguration {
 public:
+    // Configure 保存单STUN URL或显式host-only空配置；非stun URL拒绝。
     bool Configure(std::string_view url) {
-        if (!url.empty() && !call_sdp::ValidateP2PIceServerUrl(url)) {
+        if (!url.empty() && (url.rfind("stun:", 0) != 0 || !call_sdp::ValidateP2PIceServerUrl(url))) {
             Clear();
             return false;
         }
@@ -27,19 +28,62 @@ public:
             url_.clear();
         else
             url_.assign(url.data(), url.size());
+        username_.clear();
+        credential_.clear();
+        turn_only_ = false;
+        configured_ = true;
+        return true;
+    }
+
+    // ConfigureTurn 保存单个turn: UDP URL和短期凭据；空值、控制字符或超长字段均拒绝。
+    bool ConfigureTurn(std::string_view url, std::string_view username,
+                       std::string_view credential) {
+        if (url.size() > 96 || url.rfind("turn:", 0) != 0 ||
+            !call_sdp::ValidateP2PIceServerUrl(url) || username.empty() ||
+            username.size() > 128 || credential.empty() || credential.size() > 512 ||
+            HasControl(username) || HasControl(credential) || HasControl(url)) {
+            Clear();
+            return false;
+        }
+        url_.assign(url.data(), url.size());
+        username_.assign(username.data(), username.size());
+        credential_.assign(credential.data(), credential.size());
+        turn_only_ = true;
         configured_ = true;
         return true;
     }
 
     bool configured() const { return configured_; }
-    const char* stun_url() const { return url_.empty() ? nullptr : url_.c_str(); }
+    bool turn_only() const { return turn_only_; }
+    const char* stun_url() const {
+        return url_.empty() || turn_only_ ? nullptr : url_.c_str();
+    }
+    const char* ice_url() const { return url_.empty() ? nullptr : url_.c_str(); }
+    const char* username() const { return username_.empty() ? nullptr : username_.c_str(); }
+    const char* credential() const { return credential_.empty() ? nullptr : credential_.c_str(); }
     void Clear() {
         url_.clear();
+        username_.clear();
+        credential_.clear();
+        turn_only_ = false;
         configured_ = false;
     }
 
 private:
-    std::string url_;          // PeerConfiguration 借用的STUN URL，直到销毁Peer后才清空。
+    // HasControl 拒绝凭据或URL中的ASCII控制字符，避免进入底层文本解析。
+    static bool HasControl(std::string_view value) {
+        for (char ch : value) {
+            const unsigned char byte = static_cast<unsigned char>(ch);
+            if (byte < 0x20 || byte == 0x7f)
+                return true;
+        }
+        return false;
+    }
+
+    std::string url_;          // PeerConfiguration 借用的ICE URL，直到销毁Peer后才清空。
+    std::string username_;     // TURN临时用户名，不写入日志。
+    std::string credential_;   // TURN短期HMAC凭据，不写入日志。
+    bool turn_only_ = false;   // 是否强制只使用TURN中继候选。
     bool configured_ = false;  // 区分尚未配置与显式host-only空配置。
 };
 

@@ -59,6 +59,9 @@ void peer_log(char* level_tag, const char* file_name, int line_number, const cha
 
 void utils_random_string(char* s, const int len);
 
+/* utils_random_bytes 填充不可预测的交易ID字节流；ESP平台使用硬件随机数。 */
+void utils_random_bytes(void* out, size_t len);
+
 void utils_get_hmac_sha1(const char* input, size_t input_len, const char* key, size_t key_len, unsigned char* output);
 
 void utils_get_md5(const char* input, size_t input_len, unsigned char* output);

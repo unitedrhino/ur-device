@@ -59,7 +59,7 @@ TEST(VoiceWire, HumanRemoteVideoRequiresExplicitHardwareCapability) {
   EXPECT_NE(command.payload.find(R"("roles":["offerer","answerer"])"),
             std::string::npos);
   EXPECT_NE(command.payload.find(R"("ice":true)"), std::string::npos);
-  EXPECT_NE(command.payload.find(R"("iceModes":["hostOnly","stunOnly"])"),
+  EXPECT_NE(command.payload.find(R"("iceModes":["hostOnly","stunOnly","turnOnly"])"),
             std::string::npos);
   EXPECT_NE(command.payload.find(R"("relayFallback":true)"),
             std::string::npos);

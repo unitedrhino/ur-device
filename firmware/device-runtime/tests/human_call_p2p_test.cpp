@@ -52,6 +52,9 @@ struct P2PMedia final : CallMediaPort {
   CallP2PStartAuthorization authorization =
       CallP2PStartAuthorization::NotAuthorized;
   std::string ice_url;
+  std::string turn_url;
+  std::string turn_username;
+  std::string turn_credential;
   std::string remote_offer;
   std::string remote_answer;
   unsigned legacy_begins = 0;
@@ -72,6 +75,17 @@ struct P2PMedia final : CallMediaPort {
     if (!url.empty() && !call_sdp::ValidateP2PIceServerUrl(url))
       return false;
     ice_url.assign(url);
+    p2p_configured = true;
+    return true;
+  }
+  bool configure_p2p_turn_ice(std::string_view url, std::string_view username,
+                              std::string_view credential) override {
+    if (url.substr(0, 5) != "turn:" || username.empty() || credential.empty() ||
+        !call_sdp::ValidateP2PIceServerUrl(url))
+      return false;
+    turn_url.assign(url);
+    turn_username.assign(username);
+    turn_credential.assign(credential);
     p2p_configured = true;
     return true;
   }
@@ -131,6 +145,9 @@ struct P2PMedia final : CallMediaPort {
     ++closes;
     begun = is_connected = p2p_configured = false;
     ice_url.clear();
+    turn_url.clear();
+    turn_username.clear();
+    turn_credential.clear();
     remote_offer.clear();
     remote_answer.clear();
   }
@@ -243,6 +260,13 @@ std::string P2PInvitePayload(std::string_view stun_url) {
          R"(,"role":"offerer","mediaRevision":1,"relayStatus":"unavailable","expiresAt":9000000,"callGroupId":"group","tracks":[{"trackId":"mic-1","kind":"audio","sourceId":"mic","direction":"sendonly","codec":"opus","state":"requested"},{"trackId":"speaker-1","kind":"audio","sourceId":"speaker","direction":"recvonly","codec":"opus","state":"requested"},{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})";
 }
 
+std::string P2PTurnInvitePayload(std::string_view servers_json) {
+  return std::string(
+             R"json({"purpose":"humanCall","callType":"video","admission":"accept","transport":"webrtc","route":"p2p","iceMode":"turnOnly","iceServers":)json") +
+         std::string(servers_json) +
+         R"json(,"role":"offerer","mediaRevision":1,"relayStatus":"unavailable","expiresAt":9000000,"callGroupId":"group","tracks":[{"trackId":"mic-1","kind":"audio","sourceId":"mic","direction":"sendonly","codec":"opus","state":"requested"},{"trackId":"speaker-1","kind":"audio","sourceId":"speaker","direction":"recvonly","codec":"opus","state":"requested"},{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})json";
+}
+
 std::string P2PVoiceInvitePayload() {
   return R"({"purpose":"humanCall","callType":"voice","admission":"accept","transport":"webrtc","route":"p2p","iceMode":"hostOnly","iceServers":[],"role":"offerer","mediaRevision":1,"relayStatus":"unavailable","expiresAt":9000000,"callGroupId":"voice-group","tracks":[{"trackId":"voice","kind":"audio","sourceId":"microphone","sourceType":"microphone","direction":"sendrecv","codec":"opus","state":"requested"}]})";
 }
@@ -271,7 +295,7 @@ TEST(HumanCallP2P, CapabilityUsesPlatformHumanCallShapeAndHonestCallTypes) {
   const auto &payload = mqtt.sent.front().payload;
   EXPECT_NE(
       payload.find(
-          R"("humanCall":{"callTypes":["voice"],"ice":true,"iceModes":["hostOnly","stunOnly"],"relayFallback":true,"roles":["offerer","answerer"],"routes":["auto","p2p","relay"],"transport":"webrtc"})"),
+          R"("humanCall":{"callTypes":["voice"],"ice":true,"iceModes":["hostOnly","stunOnly","turnOnly"],"relayFallback":true,"roles":["offerer","answerer"],"routes":["auto","p2p","relay"],"transport":"webrtc"})"),
       std::string::npos)
       << payload;
   EXPECT_EQ(payload.find(R"("callTypes":["voice","video"])"),
@@ -358,6 +382,57 @@ TEST(HumanCallP2P, OfferStartsOnlyAfterLocalAcceptAckAndUsesPlatformIce) {
   EXPECT_NE(mqtt.sent.back().payload.find(R"("route":"p2p")"),
             std::string::npos)
       << mqtt.sent.back().payload;
+}
+
+TEST(HumanCallP2P, TurnOnlyInvitePassesScopedCredentialsAndRejectsMalformedServers) {
+  P2PMqtt mqtt;
+  P2PMedia media;
+  HumanCallConfig config;
+  config.p2p = true;
+  config.borrowed_connection = true;
+  HumanCallClient client(mqtt, media, "p/d", "p2p-turn-only", config);
+  Ready(client, mqtt, true);
+
+  Envelope invite;
+  invite.request = true;
+  invite.token = "turn-invite";
+  invite.method = "sessionInvite";
+  invite.session = "turn-session";
+  invite.event_sequence = 1;
+  invite.payload = P2PTurnInvitePayload(
+      R"([{"urls":"turn:relay.example.com:3478","username":"1900000000:turn-session","credential":"short-lived-credential"}])");
+  ASSERT_TRUE(Deliver(client, invite, 5));
+  ASSERT_EQ(client.state(), HumanCallState::Ringing);
+  ASSERT_TRUE(client.accept(6));
+  const auto accepted = Reply(
+      mqtt.sent.back(), "requestAck",
+      R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})");
+  ASSERT_TRUE(Deliver(client, accepted, 7));
+  EXPECT_EQ(media.p2p_begins, 1);
+  EXPECT_EQ(media.turn_url, "turn:relay.example.com:3478");
+  EXPECT_EQ(media.turn_username, "1900000000:turn-session");
+  EXPECT_EQ(media.turn_credential, "short-lived-credential");
+  EXPECT_TRUE(media.ice_url.empty());
+
+  for (const auto* servers : {
+           R"([])",
+           R"([{"urls":"turn:relay.example.com:3478","username":"1900000000:turn-session"}])",
+           R"([{"urls":"turn:relay.example.com:3478","username":"1900000000:turn-session","credential":"ok","extra":1}])",
+           R"([{"urls":"turns:relay.example.com:5349","username":"u","credential":"c"}])",
+           R"([{"urls":"turn:relay.example.com:3478?transport=udp","username":"u","credential":"c"}])",
+           R"([{"urls":"turn:[2001:db8::1]:3478","username":"u","credential":"c"}])",
+           R"([{"urls":"turn:relay.example.com:3478","username":"bad\nuser","credential":"c"}])",
+           R"([{"urls":"turn:relay.example.com:3478","username":"u","credential":"c"},{"urls":"turn:relay2.example.com:3478","username":"u","credential":"c"}])",
+       }) {
+    P2PMqtt bad_mqtt;
+    P2PMedia bad_media;
+    HumanCallClient bad_client(bad_mqtt, bad_media, "p/d", "p2p-turn-invalid", config);
+    Ready(bad_client, bad_mqtt, true);
+    Envelope bad = invite;
+    bad.payload = P2PTurnInvitePayload(servers);
+    EXPECT_FALSE(Deliver(bad_client, bad, 5)) << servers;
+    EXPECT_EQ(bad_media.p2p_begins, 0U);
+  }
 }
 
 TEST(HumanCallP2P, VoiceUsesSingleOpusTrackAndExplicitVoiceMode) {

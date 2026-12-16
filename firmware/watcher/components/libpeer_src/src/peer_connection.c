@@ -130,7 +130,6 @@ static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t 
 
   ESP_LOGI("peer_conn", "[connect-ms] stage=dtls_tx len=%d t=%llu", (int)len,
            (unsigned long long)(esp_timer_get_time() / 1000));
-  // LOGD("send %.4x %.4x, %ld", *(uint16_t*)buf, *(uint16_t*)(buf + 2), len);
   return agent_send(&pc->agent, buf, len);
 }
 
@@ -416,11 +415,13 @@ int peer_connection_loop(PeerConnection* pc) {
             release = 0;
           }
 
-          if (release < 0) {
+          if (pc->dtls_gate_packet_len > 0) {
+            release = 1;
+          } else if (release < 0) {
             int ret = agent_recv(&pc->agent, pc->temp_buf, sizeof(pc->temp_buf));
             if (ret > 0) {
-              /* agent_recv 在 STUN 报文上返回 0；返回 >0 说明平台 DTLS
-               * 数据已到，平台必然就绪，暂存后立即放行。 */
+              /* agent_recv 在 STUN 报文上返回 0；返回 >0 说明对端 DTLS
+               * 数据已到，对端必然就绪，暂存后立即放行。 */
               pc->dtls_gate_packet_len = ret;
               release = 1;
             }
@@ -440,7 +441,11 @@ int peer_connection_loop(PeerConnection* pc) {
                             pc->remote_fingerprint);
         PEER_CONN_TRACE("dtls_end");
       } else {
-        agent_connectivity_check(&pc->agent);
+        int early = agent_connectivity_check(&pc->agent, pc->temp_buf, sizeof(pc->temp_buf));
+        if (early > 0) {
+          /* 对端先完成ICE并发送DTLS时暂存首包，等待本端候选对成功后交给mbedTLS。 */
+          pc->dtls_gate_packet_len = early;
+        }
       }
 
       if (pc->dtls_srtp.state == DTLS_SRTP_STATE_CONNECTED) {
@@ -620,7 +625,8 @@ void peer_connection_set_local_description(PeerConnection* pc, const char* sdp, 
   pc->dtls_srtp.udp_send = peer_connection_dtls_srtp_send;
 
   agent_create_ice_credential(&pc->agent);
-  agent_gather_candidate(&pc->agent, NULL, NULL, NULL);  // host address
+  agent_set_relay_only(&pc->agent, pc->config.ice_relay_only);
+  agent_gather_candidate(&pc->agent, NULL, NULL, NULL);  // host地址；relay-only模式跳过
   for (int i = 0; i < sizeof(pc->config.ice_servers) / sizeof(pc->config.ice_servers[0]); ++i) {
     if (pc->config.ice_servers[i].urls) {
       LOGI("ice server: %s", pc->config.ice_servers[i].urls);

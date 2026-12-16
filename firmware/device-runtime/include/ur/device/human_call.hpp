@@ -47,8 +47,12 @@ public:
     virtual bool prepare() { return true; }
     // begin 创建旧relay本地媒体意图；SDP候选收集和权限仍异步完成。
     virtual bool begin() = 0;
-    // configure_p2p_ice 保存本次授权的单个STUN URL；空值明确选择host-only，TURN默认拒绝。
+    // configure_p2p_ice 保存本次授权的单个STUN URL；空值明确选择host-only。
     virtual bool configure_p2p_ice(std::string_view) { return false; }
+    // configure_p2p_turn_ice 保存本次TURN-only模式的中继URL及会话级短期凭据。
+    virtual bool configure_p2p_turn_ice(std::string_view, std::string_view, std::string_view) {
+        return false;
+    }
     // begin_p2p 按显式角色创建Peer；必须由信令任务在AfterAccept后调用，answerer提供可信offer。
     virtual bool begin_p2p(CallP2PMode, CallP2PRole, CallP2PStartAuthorization,
                            std::string_view = {}) {
@@ -655,6 +659,10 @@ private:
         CallP2PRole::Answerer; // 本端平台明确角色，禁止从SDP猜测。
     std::string p2p_stun_url_; // 空表示平台选择host-only；只保存平台实际返回的单个STUN
                                // URL。
+    bool p2p_turn_ = false; // 本次P2P是否选择TURN-only中继模式。
+    std::string p2p_turn_url_; // 平台签发的单个TURN URL。
+    std::string p2p_turn_username_; // 会话级TURN临时用户名。
+    std::string p2p_turn_credential_; // 与临时用户名匹配的短期HMAC凭据。
     std::string
         p2p_remote_offer_token_; // 已验证对端offer的原请求身份，用于重复去重。
     std::string p2p_answer_token_; // 主叫上行mediaAnswer请求的同token关联。

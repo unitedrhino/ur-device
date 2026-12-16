@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef ESP_PLATFORM
+#include <esp_random.h>
+#endif
 #include "mbedtls/md.h"
 #include "mbedtls/version.h"
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
@@ -25,6 +28,26 @@ void utils_random_string(char* s, const int len) {
   }
 
   s[len] = '\0';
+}
+
+
+/* utils_random_bytes 生成STUN交易ID等不可预测字段，避免每次复用固定常量。 */
+void utils_random_bytes(void* out, size_t len) {
+  uint8_t* p = (uint8_t*)out;
+#ifdef ESP_PLATFORM
+  esp_fill_random(p, len);
+#else
+  static uint32_t state = 0;
+  if (state == 0) {
+    state = (uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)&state;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    p[i] = (uint8_t)state;
+  }
+#endif
 }
 
 void utils_get_hmac_sha1(const char* input, size_t input_len, const char* key, size_t key_len, unsigned char* output) {

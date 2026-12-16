@@ -595,11 +595,18 @@ public:
             return true;
         return OpenPeer();
     }
-    // configure_p2p_ice 在信令任务中保存获准的单个ICE URL；空字符串表示host-only。
+    // configure_p2p_ice 在信令任务中保存获准的单个STUN URL；空字符串表示host-only。
     bool configure_p2p_ice(std::string_view ice_server_url) override {
         if (!engaged_ || pc_ != nullptr || udp_mode_ || p2p_role_ != P2PRole::kNone)
             return false;
         return p2p_ice_.Configure(ice_server_url);
+    }
+    // configure_p2p_turn_ice 在信令任务中保存turnOnly模式的TURN URL及短期凭据。
+    bool configure_p2p_turn_ice(std::string_view turn_url, std::string_view username,
+                                std::string_view credential) override {
+        if (!engaged_ || pc_ != nullptr || udp_mode_ || p2p_role_ != P2PRole::kNone)
+            return false;
+        return p2p_ice_.ConfigureTurn(turn_url, username, credential);
     }
     // BeginP2POffer 按显式语音/视频模式，仅在上层接听授权后创建offer Peer。
     bool BeginP2POffer(bool start_authorized, ur::device::CallP2PMode mode) {
@@ -1774,7 +1781,15 @@ private:
         } else {
             if (!p2p_ice_.configured())
                 return false;
-            config.ice_servers[0].urls = p2p_ice_.stun_url();  // nullptr表示明确host-only。
+            if (p2p_ice_.turn_only()) {
+                /* turnOnly仅收集TURN中继候选，凭据借自IceConfiguration直到Peer销毁。 */
+                config.ice_servers[0].urls = p2p_ice_.ice_url();
+                config.ice_servers[0].username = p2p_ice_.username();
+                config.ice_servers[0].credential = p2p_ice_.credential();
+                config.ice_relay_only = 1;
+            } else {
+                config.ice_servers[0].urls = p2p_ice_.stun_url();  // nullptr表示明确host-only。
+            }
         }
         config.audio_codec = CODEC_OPUS;
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
@@ -1834,7 +1849,8 @@ private:
             ESP_LOGI(kTag, "call P2P local %s ready (%u bytes, stun=%s)",
                      p2p_role_ == P2PRole::kOfferer ? "offer" : "answer",
                      static_cast<unsigned>(p2p_local_sdp_.size()),
-                     p2p_ice_.stun_url() == nullptr ? "host-only" : "configured");
+                     p2p_ice_.turn_only() ? "turn-only"
+                     : (p2p_ice_.stun_url() == nullptr ? "host-only" : "stun"));
             return true;
         }
         /* Relay offer保持原实现与默认STUN，完整候选由create_offer同步收集。 */

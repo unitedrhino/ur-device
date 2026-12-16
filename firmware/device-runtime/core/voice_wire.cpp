@@ -487,7 +487,8 @@ WireResult capability_command(std::string token, const VoiceCapability& capabili
             !cJSON_AddItemToArray(roles, cJSON_CreateString("offerer")) ||
             !cJSON_AddItemToArray(roles, cJSON_CreateString("answerer")) ||
             !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("hostOnly")) ||
-            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("stunOnly")))
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("stunOnly")) ||
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("turnOnly")))
           return WireResult::Invalid;
       }
     }

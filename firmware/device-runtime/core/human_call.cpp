@@ -148,7 +148,7 @@ bool receive_video_selected(const Envelope& message) {
     auto data = object_field(message);
     return cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(data.get(), "tracks")) == 4;
 }
-// P2PSelection 保存平台本次路由、明确角色、回退声明和hostOnly/stunOnly配置，不缓存TURN凭据。
+// P2PSelection 保存平台本次路由、明确角色、回退声明及hostOnly/stunOnly/turnOnly配置。
 struct P2PSelection {
     bool selected = false;
     bool explicit_relay = false;
@@ -157,10 +157,19 @@ struct P2PSelection {
     std::string route;
     std::string ice_mode;
     std::string stun_url;
+    std::string turn_url;
+    std::string turn_username;
+    std::string turn_credential;
     std::string relay_status;
     std::uint64_t media_revision = 0;
 };
-// parse_p2p_selection 严格解析P2P、显式中继或旧无扩展relay路由，拒绝TURN及未知ICE字段。
+// configure_p2p_selected_ice 按严格选择模式配置媒体端口；TURN凭据只在内存中使用。
+bool configure_p2p_selected_ice(CallMediaPort& media, const P2PSelection& p2p) {
+    if (p2p.ice_mode == "turnOnly")
+        return media.configure_p2p_turn_ice(p2p.turn_url, p2p.turn_username, p2p.turn_credential);
+    return media.configure_p2p_ice(p2p.stun_url);
+}
+// parse_p2p_selection 严格解析P2P、显式中继或旧无扩展relay路由及受控ICE服务器字段。
 bool parse_p2p_selection(const cJSON* object, bool allow_extension, P2PSelection& selection) {
     selection = {};
     const auto* route = cJSON_GetObjectItemCaseSensitive(object, "route");
@@ -219,7 +228,18 @@ bool parse_p2p_selection(const cJSON* object, bool allow_extension, P2PSelection
             return false;
     } else if (parsed.ice_mode == "stunOnly" && cJSON_GetArraySize(servers) == 1) {
         const auto* server = cJSON_GetArrayItem(servers, 0);
-        if (!exact_keys(server, {"urls"}) || !string_field(server, "urls", parsed.stun_url, 96))
+        if (!exact_keys(server, {"urls"}) || !string_field(server, "urls", parsed.stun_url, 96) ||
+            parsed.stun_url.rfind("stun:", 0) != 0 ||
+            !call_sdp::ValidateP2PIceServerUrl(parsed.stun_url))
+            return false;
+    } else if (parsed.ice_mode == "turnOnly" && cJSON_GetArraySize(servers) == 1) {
+        const auto* server = cJSON_GetArrayItem(servers, 0);
+        if (!exact_keys(server, {"urls", "username", "credential"}) ||
+            !string_field(server, "urls", parsed.turn_url, 96) ||
+            !string_field(server, "username", parsed.turn_username, 128) ||
+            !string_field(server, "credential", parsed.turn_credential, 512) ||
+            parsed.turn_url.rfind("turn:", 0) != 0 ||
+            !call_sdp::ValidateP2PIceServerUrl(parsed.turn_url))
             return false;
     } else {
         return false;
@@ -569,7 +589,8 @@ std::string capability_payload(const HumanCallConfig& config) {
             !cJSON_AddItemToArray(roles, cJSON_CreateString("offerer")) ||
             !cJSON_AddItemToArray(roles, cJSON_CreateString("answerer")) ||
             !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("hostOnly")) ||
-            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("stunOnly")))
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("stunOnly")) ||
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("turnOnly")))
             return {};
     }
     if (config.udp_av) {
@@ -789,7 +810,9 @@ bool HumanCallClient::begin_media(std::string_view session) {
         if (selected_udp_av_ ||
             (config_.mode == HumanCallMode::Video &&
              !media_.configure_video_receive(selected_receive_video_)) ||
-            !media_.configure_p2p_ice(p2p_stun_url_))
+            !(p2p_turn_ ? media_.configure_p2p_turn_ice(p2p_turn_url_, p2p_turn_username_,
+                                                         p2p_turn_credential_)
+                        : media_.configure_p2p_ice(p2p_stun_url_)))
             return false;
         if (p2p_role_ == CallP2PRole::Answerer)
             return true;  // 本端answerer等待offer事件，再创建Peer并安装remote offer。
@@ -882,6 +905,10 @@ void HumanCallClient::clear_session_state() {
     switch_stop_sent_ = false;
     p2p_role_ = CallP2PRole::Answerer;
     p2p_stun_url_.clear();
+    p2p_turn_ = false;
+    p2p_turn_url_.clear();
+    p2p_turn_username_.clear();
+    p2p_turn_credential_.clear();
     p2p_remote_offer_token_.clear();
     p2p_answer_token_.clear();
     p2p_remote_answer_seen_ = false;
@@ -1533,6 +1560,10 @@ bool HumanCallClient::receive_route_switch_notice(const Envelope& message, std::
         p2p_fallback_ = false;
         p2p_role_ = CallP2PRole::Answerer;
         p2p_stun_url_.clear();
+        p2p_turn_ = false;
+        p2p_turn_url_.clear();
+        p2p_turn_username_.clear();
+        p2p_turn_credential_.clear();
         p2p_remote_offer_token_.clear();
         p2p_answer_token_.clear();
         p2p_remote_answer_seen_ = false;
@@ -1704,6 +1735,11 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
               .udp_av; // 原创建请求与选择已严格一致，HAL必须在begin前切到同一格式。
       p2p_selected_ = false;
       p2p_fallback_ = false;
+      p2p_stun_url_.clear();
+      p2p_turn_ = false;
+      p2p_turn_url_.clear();
+      p2p_turn_username_.clear();
+      p2p_turn_credential_.clear();
       media_revision_ = 1;
       failure_reported_ = false;
       failure_acked_ = false;
@@ -1724,12 +1760,16 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             !media_.configure_udp_av(false) ||
             (config_.mode == HumanCallMode::Video &&
              !media_.configure_video_receive(selected_receive_video_)) ||
-            !media_.configure_p2p_ice(p2p.stun_url))
+            !configure_p2p_selected_ice(media_, p2p))
           return false;
         p2p_selected_ = true;
         p2p_fallback_ = p2p.fallback_required;
         p2p_role_ = p2p.role;
         p2p_stun_url_ = std::move(p2p.stun_url);
+        p2p_turn_ = p2p.ice_mode == "turnOnly";
+        p2p_turn_url_ = std::move(p2p.turn_url);
+        p2p_turn_username_ = std::move(p2p.turn_username);
+        p2p_turn_credential_ = std::move(p2p.turn_credential);
       } else if (!begin_media(message.session)) {
         return false;
       }
@@ -2085,6 +2125,10 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
         switch_stop_sent_ = false;
         p2p_role_ = p2p.role;
         p2p_stun_url_ = std::move(p2p.stun_url);
+        p2p_turn_ = p2p.ice_mode == "turnOnly";
+        p2p_turn_url_ = std::move(p2p.turn_url);
+        p2p_turn_username_ = std::move(p2p.turn_username);
+        p2p_turn_credential_ = std::move(p2p.turn_credential);
         ++negotiation_round_;
         phase_at_ = now;
         state_ = HumanCallState::Ringing;
@@ -2731,7 +2775,10 @@ bool HumanCallClient::accept(std::uint64_t now) {
         state_ = HumanCallState::Ending;
         return true;
     }
-    if (p2p_selected_ && !media_.configure_p2p_ice(p2p_stun_url_)) {
+    if (p2p_selected_ &&
+        !(p2p_turn_ ? media_.configure_p2p_turn_ice(p2p_turn_url_, p2p_turn_username_,
+                                                     p2p_turn_credential_)
+                    : media_.configure_p2p_ice(p2p_stun_url_))) {
         retire_invite();
         media_.close();
         if (!send("sessionReject", invite_token_, R"({"reason":"busy"})", true))

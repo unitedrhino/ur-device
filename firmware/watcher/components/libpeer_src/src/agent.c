@@ -38,8 +38,14 @@
 #define AGENT_STUN_ATTEMPT_MS 400    /* 单次事务接收预算（ms） */
 #define AGENT_STUN_SEND_ATTEMPTS 3   /* 发送次数上限（含首发，其余为重传） */
 #define AGENT_STUN_SEND_RETRY_MS 20  /* 重传/发送失败重试前的等待（ms） */
+#define AGENT_TURN_ATTEMPT_MS 700    /* 单次TURN事务响应等待预算（ms） */
+#define AGENT_TURN_MAX_ATTEMPTS 3    /* TURN鉴权/绑定事务重试上限 */
+#define AGENT_TURN_IO_SIZE (CONFIG_MTU + 4) /* STUN/ChannelData封装缓冲 */
+
+static void agent_turn_reset(Agent* agent);
 
 void agent_clear_candidates(Agent* agent) {
+  agent_turn_reset(agent);
   agent->local_candidates_count = 0;
   agent->remote_candidates_count = 0;
   agent->candidate_pairs_num = 0;
@@ -61,6 +67,7 @@ int agent_create(Agent* agent) {
   LOGI("create IPv6 UDP socket: %d", agent->udp_sockets[1].fd);
 #endif
 
+  memset(&agent->turn, 0, sizeof(agent->turn));
   agent_clear_candidates(agent);
   memset(agent->remote_ufrag, 0, sizeof(agent->remote_ufrag));
   memset(agent->remote_upwd, 0, sizeof(agent->remote_upwd));
@@ -70,6 +77,7 @@ int agent_create(Agent* agent) {
 }
 
 void agent_destroy(Agent* agent) {
+  agent_turn_reset(agent);
   if (agent->udp_sockets[0].fd > 0) {
     udp_socket_close(&agent->udp_sockets[0]);
   }
@@ -83,7 +91,7 @@ void agent_destroy(Agent* agent) {
 
 /* 单次收包：以 poll_ms 为 select 超时等待任一 UDP socket 可读。
  * 返回 >0 为收到的字节数，0 为超时，<0 为 select 错误。 */
-static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len, int poll_ms) {
+static int agent_socket_recv_raw(Agent* agent, Address* addr, uint8_t* buf, int len, int poll_ms) {
   int ret = -1;
   int i = 0;
   int maxfd = -1;
@@ -131,7 +139,7 @@ static int agent_socket_recv_attempts(Agent* agent, Address* addr, uint8_t* buf,
   int ret = -1;
   int i = 0;
   for (i = 0; i < maxtimes; i++) {
-    if ((ret = agent_socket_recv(agent, addr, buf, len, AGENT_POLL_TIMEOUT)) != 0) {
+    if ((ret = agent_socket_recv_raw(agent, addr, buf, len, AGENT_POLL_TIMEOUT)) != 0) {
       break;
     }
   }
@@ -144,7 +152,7 @@ static int agent_socket_recv_attempts(Agent* agent, Address* addr, uint8_t* buf,
 static int agent_socket_recv_until(Agent* agent, Address* addr, uint8_t* buf, int len, int poll_ms, uint32_t deadline_ms) {
   int ret;
   do {
-    ret = agent_socket_recv(agent, addr, buf, len, poll_ms);
+    ret = agent_socket_recv_raw(agent, addr, buf, len, poll_ms);
     if (ret != 0) {
       break;
     }
@@ -161,6 +169,349 @@ static int agent_socket_send(Agent* agent, Address* addr, const uint8_t* buf, in
       return udp_socket_sendto(&agent->udp_sockets[0], addr, buf, len);
   }
   return -1;
+}
+
+
+/* agent_turn_reset 释放TURN临时缓冲并清空分配状态；不清外部UDP socket。 */
+static void agent_turn_reset(Agent* agent) {
+  if (agent->turn.io_buf != NULL) {
+    free(agent->turn.io_buf);
+  }
+  memset(&agent->turn, 0, sizeof(agent->turn));
+}
+
+void agent_set_relay_only(Agent* agent, int enabled) {
+  if (agent != NULL) {
+    agent->turn.relay_only = enabled ? 1 : 0;
+  }
+}
+
+static int agent_turn_copy_text(char* dst, size_t cap, const char* src) {
+  if (dst == NULL || cap == 0 || src == NULL) {
+    return -1;
+  }
+  const size_t len = strlen(src);
+  if (len == 0 || len >= cap) {
+    return -1;
+  }
+  memcpy(dst, src, len + 1);
+  return 0;
+}
+
+static int agent_turn_add_auth(Agent* agent, StunMessage* msg) {
+  if (stun_msg_write_attr(msg, STUN_ATTR_TYPE_USERNAME,
+                          (uint16_t)strlen(agent->turn.username), agent->turn.username) != 0 ||
+      stun_msg_write_attr(msg, STUN_ATTR_TYPE_REALM,
+                          (uint16_t)strlen(agent->turn.realm), agent->turn.realm) != 0 ||
+      stun_msg_write_attr(msg, STUN_ATTR_TYPE_NONCE,
+                          (uint16_t)strlen(agent->turn.nonce), agent->turn.nonce) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+static void agent_turn_update_nonce(Agent* agent, const StunMessage* resp) {
+  if (resp->realm[0] != '\0') {
+    agent_turn_copy_text(agent->turn.realm, sizeof(agent->turn.realm), resp->realm);
+  }
+  if (resp->nonce[0] != '\0') {
+    agent_turn_copy_text(agent->turn.nonce, sizeof(agent->turn.nonce), resp->nonce);
+  }
+}
+
+static int agent_turn_send_request(Agent* agent, StunMessage* req, StunMessage* resp) {
+  StunHeader* req_header = (StunHeader*)req->buf;
+  if (agent_socket_send(agent, &agent->turn.server_addr, req->buf, (int)req->size) < 0) {
+    return -1;
+  }
+  uint32_t deadline = ports_get_epoch_time() + AGENT_TURN_ATTEMPT_MS;
+  uint8_t raw[STUN_ATTR_BUF_SIZE];
+  while ((int32_t)(deadline - ports_get_epoch_time()) > 0) {
+    Address from;
+    int n = agent_socket_recv_until(agent, &from, raw, sizeof(raw), 20, deadline);
+    if (n < 0) {
+      return -1;
+    }
+    if (n == 0) {
+      continue;
+    }
+    if ((size_t)n < sizeof(StunHeader) || n > (int)sizeof(raw) || stun_probe(raw, (size_t)n) != 0) {
+      continue;
+    }
+    StunHeader* got = (StunHeader*)raw;
+    if (memcmp(got->transaction_id, req_header->transaction_id,
+               sizeof(req_header->transaction_id)) != 0) {
+      continue;
+    }
+    memset(resp, 0, sizeof(*resp));
+    memcpy(resp->buf, raw, (size_t)n);
+    resp->size = (size_t)n;
+    stun_parse_msg_buf(resp);
+    return 0;
+  }
+  return -1;
+}
+
+static int agent_turn_write_xor_peer(Agent* agent, StunMessage* msg, const Address* peer) {
+  uint8_t value[20];
+  uint8_t mask[16];
+  memset(value, 0, sizeof(value));
+  memset(mask, 0, sizeof(mask));
+  uint32_t magic = htonl(MAGIC_COOKIE);
+  StunHeader* header = (StunHeader*)msg->buf;
+  memcpy(mask, &magic, sizeof(magic));
+  memcpy(mask + 4, header->transaction_id, sizeof(header->transaction_id));
+  int len = stun_set_mapped_address((char*)value, mask, (Address*)peer);
+  if (len <= 0) {
+    return -1;
+  }
+  return stun_msg_write_attr(msg, STUN_ATTR_TYPE_XOR_PEER_ADDRESS, (uint16_t)len, (char*)value);
+}
+
+/* agent_turn_allocate 完成 Allocate 鉴权与分配，仅把 relay 地址作为本地候选加入。 */
+static int agent_turn_allocate(Agent* agent, const Address* serv_addr, const char* username, const char* credential) {
+  if (agent == NULL || serv_addr == NULL || username == NULL || credential == NULL) {
+    return -1;
+  }
+  if (agent->turn.io_buf == NULL) {
+    agent->turn.io_buf = (uint8_t*)malloc(AGENT_TURN_IO_SIZE);
+    if (agent->turn.io_buf == NULL) {
+      return -1;
+    }
+  }
+  if (agent_turn_copy_text(agent->turn.username, sizeof(agent->turn.username), username) != 0 ||
+      agent_turn_copy_text(agent->turn.credential, sizeof(agent->turn.credential), credential) != 0) {
+    return -1;
+  }
+  agent->turn.enabled = 1;
+  agent->turn.allocated = 0;
+  agent->turn.channel_ready = 0;
+  agent->turn.realm[0] = '\0';
+  agent->turn.nonce[0] = '\0';
+  memcpy(&agent->turn.server_addr, serv_addr, sizeof(Address));
+
+  const uint8_t transport[4] = {17, 0, 0, 0};
+  Address relay_addr;
+  memset(&relay_addr, 0, sizeof(relay_addr));
+  uint32_t granted_lifetime = 0;
+  StunMessage req;
+  StunMessage resp;
+  int got_challenge = 0;
+
+  /* 首次不带凭据请求触发标准401，获取服务器 realm/nonce。 */
+  for (int attempt = 0; attempt < AGENT_TURN_MAX_ATTEMPTS && !got_challenge; attempt++) {
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    stun_msg_create(&req, STUN_METHOD_ALLOCATE);
+    if (stun_msg_write_attr(&req, STUN_ATTR_TYPE_REQUESTED_TRANSPORT, 4, (char*)transport) != 0) {
+      return -1;
+    }
+    if (agent_turn_send_request(agent, &req, &resp) != 0) {
+      continue;
+    }
+    if (resp.stunclass == STUN_CLASS_ERROR) {
+      agent_turn_update_nonce(agent, &resp);
+      if (agent->turn.realm[0] != '\0' && agent->turn.nonce[0] != '\0') {
+        got_challenge = 1;
+      }
+    } else if (resp.stunclass == STUN_CLASS_RESPONSE && resp.stunmethod == STUN_METHOD_ALLOCATE) {
+      memcpy(&relay_addr, &resp.relayed_addr, sizeof(relay_addr));
+      granted_lifetime = resp.lifetime != 0 ? resp.lifetime : 600;
+      break;
+    }
+  }
+  if (!got_challenge && relay_addr.family == 0) {
+    LOGW("TURN allocate challenge failed");
+    return -1;
+  }
+
+  if (got_challenge) {
+    for (int attempt = 0; attempt < AGENT_TURN_MAX_ATTEMPTS; attempt++) {
+      memset(&req, 0, sizeof(req));
+      memset(&resp, 0, sizeof(resp));
+      stun_msg_create(&req, STUN_METHOD_ALLOCATE);
+      if (stun_msg_write_attr(&req, STUN_ATTR_TYPE_REQUESTED_TRANSPORT, 4, (char*)transport) != 0 ||
+          agent_turn_add_auth(agent, &req) != 0) {
+        return -1;
+      }
+      if (stun_msg_finish(&req, STUN_CREDENTIAL_LONG_TERM, agent->turn.credential,
+                          strlen(agent->turn.credential)) != 0) {
+        return -1;
+      }
+      if (agent_turn_send_request(agent, &req, &resp) != 0) {
+        continue;
+      }
+      if (resp.stunclass == STUN_CLASS_RESPONSE && resp.stunmethod == STUN_METHOD_ALLOCATE) {
+        memcpy(&relay_addr, &resp.relayed_addr, sizeof(relay_addr));
+        granted_lifetime = resp.lifetime != 0 ? resp.lifetime : 600;
+        break;
+      }
+      if (resp.stunclass == STUN_CLASS_ERROR) {
+        LOGW("TURN allocate error code=%u", (unsigned)resp.error_code);
+        agent_turn_update_nonce(agent, &resp);
+        if (resp.error_code == 438) {
+          continue;
+        }
+        return -1;
+      }
+    }
+  }
+
+  if (relay_addr.family == 0 || relay_addr.port == 0 ||
+      agent->local_candidates_count >= AGENT_MAX_CANDIDATES) {
+    LOGW("TURN allocate failed relay family=%u port=%u", (unsigned)relay_addr.family,
+         (unsigned)relay_addr.port);
+    return -1;
+  }
+
+  IceCandidate* candidate = &agent->local_candidates[agent->local_candidates_count];
+  ice_candidate_create(candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_RELAY, &relay_addr);
+  memcpy(&candidate->raddr, serv_addr, sizeof(Address));
+  agent->local_candidates_count++;
+  memcpy(&agent->turn.relay_addr, &relay_addr, sizeof(Address));
+  agent->turn.lifetime = granted_lifetime;
+  agent->turn.allocated_at = ports_get_epoch_time();
+  agent->turn.allocated = 1;
+  agent->turn.channel_ready = 0;
+  memset(&agent->turn.channel_peer, 0, sizeof(agent->turn.channel_peer));
+  char relay_text[ADDRSTRLEN] = {0};
+  addr_to_string(&relay_addr, relay_text, sizeof(relay_text));
+  LOGW("TURN relay allocated %s:%u lifetime=%u", relay_text, (unsigned)relay_addr.port,
+       (unsigned)granted_lifetime);
+  return 0;
+}
+
+static int agent_turn_channel_bind(Agent* agent, const Address* peer_addr) {
+  for (int attempt = 0; attempt < AGENT_TURN_MAX_ATTEMPTS; attempt++) {
+    StunMessage req;
+    StunMessage resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    stun_msg_create(&req, STUN_METHOD_CHANNEL_BIND);
+    uint8_t channel_value[4] = {0};
+    channel_value[0] = (uint8_t)((AGENT_TURN_CHANNEL >> 8) & 0xFF);
+    channel_value[1] = (uint8_t)(AGENT_TURN_CHANNEL & 0xFF);
+    if (stun_msg_write_attr(&req, STUN_ATTR_TYPE_CHANNEL_NUMBER, 4, (char*)channel_value) != 0 ||
+        agent_turn_write_xor_peer(agent, &req, peer_addr) != 0 ||
+        agent_turn_add_auth(agent, &req) != 0 ||
+        stun_msg_finish(&req, STUN_CREDENTIAL_LONG_TERM, agent->turn.credential,
+                        strlen(agent->turn.credential)) != 0) {
+      return -1;
+    }
+    if (agent_turn_send_request(agent, &req, &resp) != 0) {
+      continue;
+    }
+    if (resp.stunclass == STUN_CLASS_RESPONSE && resp.stunmethod == STUN_METHOD_CHANNEL_BIND) {
+      return 0;
+    }
+    if (resp.stunclass == STUN_CLASS_ERROR) {
+      LOGW("TURN channel bind error code=%u", (unsigned)resp.error_code);
+      agent_turn_update_nonce(agent, &resp);
+      if (resp.error_code == 438) {
+        continue;
+      }
+      return -1;
+    }
+  }
+  LOGW("TURN channel bind timeout");
+  return -1;
+}
+
+/* agent_turn_ensure_peer 在首次向远端候选发送前完成通道绑定并缓存映射。 */
+static int agent_turn_ensure_peer(Agent* agent, const Address* peer_addr) {
+  if (!agent->turn.enabled) {
+    return 0;
+  }
+  if (!agent->turn.allocated) {
+    return -1;
+  }
+  if (agent->turn.channel_ready && addr_equal(&agent->turn.channel_peer, peer_addr)) {
+    return 0;
+  }
+  if (agent_turn_channel_bind(agent, peer_addr) != 0) {
+    return -1;
+  }
+  memcpy(&agent->turn.channel_peer, peer_addr, sizeof(Address));
+  agent->turn.channel_ready = 1;
+  char peer_text[ADDRSTRLEN] = {0};
+  addr_to_string(peer_addr, peer_text, sizeof(peer_text));
+  LOGW("TURN channel bound peer=%s:%u", peer_text, (unsigned)peer_addr->port);
+  return 0;
+}
+
+static int agent_turn_should_relay(Agent* agent) {
+  if (!agent->turn.allocated) {
+    return 0;
+  }
+  if (agent->turn.relay_only) {
+    return 1;
+  }
+  return agent->nominated_pair != NULL && agent->nominated_pair->local != NULL &&
+         agent->nominated_pair->local->type == ICE_CANDIDATE_TYPE_RELAY;
+}
+
+static int agent_peer_send(Agent* agent, const Address* addr, const uint8_t* buf, int len) {
+  if (!agent_turn_should_relay(agent)) {
+    return agent_socket_send(agent, (Address*)addr, buf, len);
+  }
+  if (len < 0 || len + 4 > AGENT_TURN_IO_SIZE || agent->turn.io_buf == NULL) {
+    LOGW("TURN send too large len=%d cap=%d", len, (int)AGENT_TURN_IO_SIZE);
+    return -1;
+  }
+  if (agent_turn_ensure_peer(agent, addr) != 0) {
+    return -1;
+  }
+  uint8_t* out = agent->turn.io_buf;
+  out[0] = (uint8_t)((AGENT_TURN_CHANNEL >> 8) & 0xFF);
+  out[1] = (uint8_t)(AGENT_TURN_CHANNEL & 0xFF);
+  out[2] = (uint8_t)((len >> 8) & 0xFF);
+  out[3] = (uint8_t)(len & 0xFF);
+  memcpy(out + 4, buf, (size_t)len);
+  int ret = agent_socket_send(agent, &agent->turn.server_addr, out, len + 4);
+  if (ret < 0) {
+    return ret;
+  }
+  return len;
+}
+
+/* agent_socket_recv 对TURN客户端解封ChannelData；控制响应由TURN事务函数直接读取。 */
+static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len, int poll_ms) {
+  if (!agent->turn.enabled || !agent->turn.allocated || agent->turn.io_buf == NULL) {
+    return agent_socket_recv_raw(agent, addr, buf, len, poll_ms);
+  }
+  Address from;
+  memset(&from, 0, sizeof(from));
+  int n = agent_socket_recv_raw(agent, &from, agent->turn.io_buf, AGENT_TURN_IO_SIZE, poll_ms);
+  if (n <= 0) {
+    return n;
+  }
+  uint8_t* raw = agent->turn.io_buf;
+  if (raw[0] >= 0x40 && raw[0] <= 0x7F) {
+    /* ChannelData: 2字节通道号 + 2字节长度 + 原始对端报文。 */
+    uint16_t channel = (uint16_t)(((uint16_t)raw[0] << 8) | raw[1]);
+    uint16_t payload_len = (uint16_t)(((uint16_t)raw[2] << 8) | raw[3]);
+    if (channel != AGENT_TURN_CHANNEL || n < 4 || payload_len > (uint16_t)(n - 4) ||
+        payload_len > (uint16_t)len) {
+      return 0;
+    }
+    memcpy(buf, raw + 4, payload_len);
+    if (addr != NULL) {
+      memcpy(addr, &agent->turn.channel_peer, sizeof(Address));
+    }
+    return (int)payload_len;
+  }
+  if (stun_probe(raw, (size_t)n) == 0) {
+    /* TURN控制响应/数据指示不交给PeerConnection STUN状态机。 */
+    return 0;
+  }
+  if (n > len) {
+    n = len;
+  }
+  memcpy(buf, raw, (size_t)n);
+  if (addr != NULL) {
+    memcpy(addr, &from, sizeof(Address));
+  }
+  return n;
 }
 
 static int agent_create_host_addr(Agent* agent) {
@@ -234,64 +585,6 @@ static int agent_create_stun_addr(Agent* agent, Address* serv_addr) {
   return ret;
 }
 
-static int agent_create_turn_addr(Agent* agent, Address* serv_addr, const char* username, const char* credential) {
-  int ret = -1;
-  uint32_t attr = ntohl(0x11000000);
-  Address turn_addr;
-  StunMessage send_msg;
-  StunMessage recv_msg;
-  memset(&recv_msg, 0, sizeof(recv_msg));
-  memset(&send_msg, 0, sizeof(send_msg));
-  stun_msg_create(&send_msg, STUN_METHOD_ALLOCATE);
-  stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_TRANSPORT, sizeof(attr), (char*)&attr);  // UDP
-  stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_USERNAME, strlen(username), (char*)username);
-
-  ret = agent_socket_send(agent, serv_addr, send_msg.buf, send_msg.size);
-  if (ret == -1) {
-    LOGE("Failed to send TURN Binding Request.");
-    return -1;
-  }
-
-  ret = agent_socket_recv_attempts(agent, NULL, recv_msg.buf, sizeof(recv_msg.buf), AGENT_STUN_RECV_MAXTIMES);
-  if (ret <= 0) {
-    LOGD("Failed to receive STUN Binding Response.");
-    return ret;
-  }
-
-  stun_parse_msg_buf(&recv_msg);
-
-  if (recv_msg.stunclass == STUN_CLASS_ERROR && recv_msg.stunmethod == STUN_METHOD_ALLOCATE) {
-    memset(&send_msg, 0, sizeof(send_msg));
-    stun_msg_create(&send_msg, STUN_METHOD_ALLOCATE);
-    stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_TRANSPORT, sizeof(attr), (char*)&attr);  // UDP
-    stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_USERNAME, strlen(username), (char*)username);
-    stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_NONCE, strlen(recv_msg.nonce), recv_msg.nonce);
-    stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REALM, strlen(recv_msg.realm), recv_msg.realm);
-    stun_msg_finish(&send_msg, STUN_CREDENTIAL_LONG_TERM, credential, strlen(credential));
-  } else {
-    LOGE("Invalid TURN Binding Response.");
-    return -1;
-  }
-
-  ret = agent_socket_send(agent, serv_addr, send_msg.buf, send_msg.size);
-  if (ret < 0) {
-    LOGE("Failed to send TURN Binding Request.");
-    return -1;
-  }
-
-  agent_socket_recv_attempts(agent, NULL, recv_msg.buf, sizeof(recv_msg.buf), AGENT_STUN_RECV_MAXTIMES);
-  if (ret <= 0) {
-    LOGD("Failed to receive TURN Binding Response.");
-    return ret;
-  }
-
-  stun_parse_msg_buf(&recv_msg);
-  memcpy(&turn_addr, &recv_msg.relayed_addr, sizeof(Address));
-  IceCandidate* ice_candidate = agent->local_candidates + agent->local_candidates_count++;
-  ice_candidate_create(ice_candidate, agent->local_candidates_count, ICE_CANDIDATE_TYPE_RELAY, &turn_addr);
-  return ret;
-}
-
 void agent_gather_candidate(Agent* agent, const char* urls, const char* username, const char* credential) {
   char* pos;
   int port;
@@ -303,7 +596,9 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
   memset(hostname, 0, sizeof(hostname));
 
   if (urls == NULL) {
-    agent_create_host_addr(agent);
+    if (!agent->turn.relay_only) {
+      agent_create_host_addr(agent);
+    }
     return;
   }
 
@@ -337,8 +632,9 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
              addr_string, port, ret, agent->local_candidates_count,
              (unsigned)(ports_get_epoch_time() - gather_start_ms));
       } else if (strncmp(urls, "turn:", 5) == 0) {
-        LOGD("Create turn addr");
-        agent_create_turn_addr(agent, &resolved_addr, username, credential);
+        if (agent_turn_allocate(agent, &resolved_addr, username, credential) != 0) {
+          LOGW("TURN gather failed server=%s:%d", addr_string, port);
+        }
       }
     }
   }
@@ -363,7 +659,7 @@ void agent_get_local_description(Agent* agent, char* description, int length) {
 }
 
 int agent_send(Agent* agent, const uint8_t* buf, int len) {
-  return agent_socket_send(agent, &agent->nominated_pair->remote->addr, buf, len);
+  return agent_peer_send(agent, &agent->nominated_pair->remote->addr, buf, len);
 }
 
 static void agent_create_binding_response(Agent* agent, StunMessage* msg, Address* addr) {
@@ -420,7 +716,7 @@ int agent_send_binding_request(Agent* agent) {
   memcpy(agent->binding_request_transaction_id, header->transaction_id,
          sizeof(agent->binding_request_transaction_id));
   agent->binding_request_pending = 1;
-  ret = agent_socket_send(agent, &agent->nominated_pair->remote->addr, msg.buf, msg.size);
+  ret = agent_peer_send(agent, &agent->nominated_pair->remote->addr, msg.buf, (int)msg.size);
   return ret;
 }
 
@@ -440,7 +736,7 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
         header = (StunHeader*)stun_msg->buf;
         memcpy(agent->transaction_id, header->transaction_id, sizeof(header->transaction_id));
         agent_create_binding_response(agent, &msg, addr);
-        agent_socket_send(agent, addr, msg.buf, msg.size);
+        agent_peer_send(agent, addr, msg.buf, (int)msg.size);
       } else if (stun_msg->username[0] == '\0') {
         // 对端 ICE-lite 的连接保活是无可凭据的简单 binding request；
         // 不回应会让对端 DisconnectedTimeout 判链路断开（长稳会话断链根因），
@@ -448,7 +744,7 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
         header = (StunHeader*)stun_msg->buf;
         memcpy(agent->transaction_id, header->transaction_id, sizeof(header->transaction_id));
         agent_create_binding_response(agent, &msg, addr);
-        agent_socket_send(agent, addr, msg.buf, msg.size);
+        agent_peer_send(agent, addr, msg.buf, (int)msg.size);
       }
       break;
     default:
@@ -567,7 +863,7 @@ void agent_update_candidate_pairs(Agent* agent) {
   }
 }
 
-int agent_connectivity_check(Agent* agent) {
+int agent_connectivity_check(Agent* agent, uint8_t* early_payload, int early_payload_cap) {
   char addr_string[ADDRSTRLEN];
   uint8_t buf[1400];
 
@@ -586,7 +882,15 @@ int agent_connectivity_check(Agent* agent) {
     agent_send_binding_request(agent);
   }
 
-  agent_recv(agent, buf, sizeof(buf));
+  int payload_len = agent_recv(agent, buf, sizeof(buf));
+  if (payload_len > 0 && early_payload != NULL && payload_len <= early_payload_cap) {
+    /* DTLS首包可能早于本端完成ICE检查到达；暂存给PeerConnection，不能丢弃。 */
+    memcpy(early_payload, buf, (size_t)payload_len);
+    if (agent->nominated_pair->state == ICE_CANDIDATE_STATE_SUCCEEDED) {
+      agent->selected_pair = agent->nominated_pair;
+    }
+    return payload_len;
+  }
 
   if (agent->nominated_pair->state == ICE_CANDIDATE_STATE_SUCCEEDED) {
     agent->selected_pair = agent->nominated_pair;

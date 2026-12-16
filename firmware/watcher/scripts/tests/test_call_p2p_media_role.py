@@ -160,6 +160,20 @@ int main() {
     assert(std::strcmp(ice.stun_url(), "stun:192.0.2.1:3478") == 0);
     assert(!ice.Configure("turn:relay.example.com:3478"));
     assert(!ice.configured() && ice.stun_url() == nullptr);
+    assert(ice.ConfigureTurn("turn:relay.example.com:3478", "1900000000:session",
+                             "short-lived-credential"));
+    assert(ice.configured() && ice.turn_only() && ice.stun_url() == nullptr);
+    assert(std::strcmp(ice.ice_url(), "turn:relay.example.com:3478") == 0);
+    assert(std::strcmp(ice.username(), "1900000000:session") == 0);
+    assert(std::strcmp(ice.credential(), "short-lived-credential") == 0);
+    assert(!ice.ConfigureTurn("stun:relay.example.com:3478", "u", "c"));
+    assert(!ice.configured());
+    assert(!ice.ConfigureTurn("turn:relay.example.com:3478", "", "c"));
+    assert(!ice.ConfigureTurn("turn:relay.example.com:3478", "bad\nuser", "c"));
+    assert(!ice.ConfigureTurn("turn:relay.example.com:3478", "u", "bad\rcred"));
+    assert(ValidateP2PIceServerUrl("turn:relay.example.com:3478"));
+    assert(!ValidateP2PIceServerUrl("turns:relay.example.com:5349"));
+    assert(!ValidateP2PIceServerUrl("turn:relay.example.com:3478?transport=udp"));
     assert(!ValidateP2PIceServerUrl("stun:server.example.com"));
     assert(!ValidateP2PIceServerUrl("stuns:server.example.com:5349"));
     assert(!ValidateP2PIceServerUrl("stun:[2001:db8::1]:3478"));
@@ -367,6 +381,8 @@ int main(int argc, char** argv) {
         self.assertIn("bool configure_p2p_ice(std::string_view ice_server_url) override", source)
         self.assertIn("bool begin_p2p(ur::device::CallP2PMode mode", source)
         self.assertIn("p2p_ice_.stun_url()", source)
+        self.assertIn("bool configure_p2p_turn_ice(std::string_view turn_url", source)
+        self.assertIn("config.ice_relay_only = 1", source)
         self.assertIn("AssignValidatedP2POffer(", source)
 
     def test_relay_path_still_uses_existing_offer_and_answer(self):
