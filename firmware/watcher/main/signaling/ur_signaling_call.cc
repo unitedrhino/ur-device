@@ -400,6 +400,9 @@ private:
     bool remote_video_pause_sent_ = false;             // 平台停止原接收轨的控制只交付一次。
     std::atomic<bool> remote_video_disabled_{false};   // 连续慢帧或音频缺帧后本次通话永久停显。
     std::atomic<std::uint64_t> remote_frame_at_{0};    // 最近交给UI的新帧，用于500ms过期清屏。
+    std::atomic<bool> remote_frame_seen_{false};       // 本次通话是否已呈现过远端真实帧。
+    std::atomic<int> renderer_rx_logs_{0};             // 下行视频NALU取证日志节流计数。
+    std::uint64_t renderer_started_at_ = 0;            // 渲染器实际启动时刻，用于首帧观察宽限。
     ur::device::RemoteVideoGate remote_video_gate_;    // 解码线程内使用；启动线程前重置。
     /* 渲染器错峰启动前缓存最近参数集与IDR：首帧常早于+2s到达，
      * 缓存后在 Start 时回放，避免只能等待 PLI 触发对端重建。 */
@@ -1887,18 +1890,23 @@ private:
             self->owner_.remote_video_disabled_.load()) {
             return;
         }
+        int type = -1;
+        if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
+            type = data[3] & 0x1F;
+        } else if (size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
+                   data[3] == 1) {
+            type = data[4] & 0x1F;
+        }
         if (!self->owner_.renderer_started_) {
             /* 仅缓存 SPS/PPS/IDR，P 帧在等 IDR 期间无意义；渲染器未安排启动
              * （如语音通话或旧路径）时不缓存。 */
             if (self->owner_.renderer_start_at_ == 0 || size > 65536) {
                 return;
             }
-            int type = -1;
-            if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
-                type = data[3] & 0x1F;
-            } else if (size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
-                       data[3] == 1) {
-                type = data[4] & 0x1F;
+            if ((type == 5 || type == 7 || type == 8) &&
+                self->owner_.renderer_rx_logs_.fetch_add(1, std::memory_order_relaxed) < 12) {
+                ESP_LOGI(kTag, "renderer pending nalu type=%d size=%u", type,
+                         static_cast<unsigned>(size));
             }
             if (type == 7) {
                 /* 新参数集意味着新序列，旧 IDR 不再匹配。 */
@@ -1910,6 +1918,10 @@ private:
                 self->owner_.renderer_pending_idr_.Assign(data, size);
             }
             return;
+        }
+        if (self->owner_.renderer_rx_logs_.fetch_add(1, std::memory_order_relaxed) < 12) {
+            ESP_LOGI(kTag, "renderer rx nalu type=%d size=%u", type,
+                     static_cast<unsigned>(size));
         }
         auto* renderer = ur::device::GetCallVideoRenderer();
         if (renderer != nullptr) {
@@ -2455,13 +2467,19 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
         remote_video_pause_sent_ = true;
 #endif
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+    /* 首帧观察宽限：对端关键帧重建与发送可能晚于渲染器启动，此时若因单次
+     * 120ms 音频采集抖动就永久停显，会双向都黑屏；仅在尚未呈现任何远端帧时
+     * 给 PLI/IDR 一个有限窗口，呈现后立即恢复音频优先停显。 */
+    const auto media_now = static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
+    const bool first_frame_grace =
+        media_active_ && renderer_started_ && !remote_frame_seen_.load() &&
+        renderer_started_at_ != 0 && media_now < renderer_started_at_ + 4000;
     // UDP AV 的 JPEG 解码器自带独立慢帧门；音频采集窗口只约束共享CPU的WebRTC渲染器，
     // 避免UDP音频启动爬坡把本地屏幕误停显。
     if (media_active_ && media_ && !media_->IsUDP()) {
         const auto audio_frames = media_->AudioUpFrames();
-        if (audio_capture_gate_.overloaded(esp_timer_get_time() / 1000, audio_frames,
-                                           mic_paused_) &&
-            !remote_video_disabled_.exchange(true))
+        if (audio_capture_gate_.overloaded(media_now, audio_frames, mic_paused_) &&
+            !first_frame_grace && !remote_video_disabled_.exchange(true))
             ESP_LOGW(kTag, "remote video disabled audio gate frames=%u", audio_frames);
     }
 #if CONFIG_UR_AI_SIGNALING_H264_UPLINK
@@ -2469,9 +2487,8 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
         video_->PrioritizeAudio();
 #endif
     if (media_active_ && renderer_started_) {
-        const auto media_now = static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
         if ((!mic_paused_ && media_now > media_started_at_ + 3000 &&
-             media_now > audio_capture_at_ + 120) ||
+             media_now > audio_capture_at_ + 120 && !first_frame_grace) ||
             heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192)
             remote_video_disabled_.store(true);  // 音频先行，收画面不能阻塞麦克风采集。
         auto last_frame = remote_frame_at_.load();
@@ -3087,6 +3104,9 @@ void UrSignalingCall::Impl::StartMedia() {
     // 先完成相机DMA分配，错峰启动对端画面；慢帧和音频缺帧由Poll停显。
     media_started_at_ = audio_capture_at_ = esp_timer_get_time() / 1000;
     remote_video_disabled_.store(false);
+    remote_frame_seen_.store(false);
+    renderer_rx_logs_.store(0);
+    renderer_started_at_ = 0;
     audio_capture_gate_ = {};
     remote_video_pause_sent_ = false;
     remote_frame_at_.store(0);
@@ -3108,6 +3128,7 @@ void UrSignalingCall::Impl::StartMedia() {
     renderer_pending_pps_.Reset();
     renderer_pending_idr_.Reset();
     renderer_start_at_ = !voice_call_ && !(media_ && media_->IsUDP()) && remote_video_selected_
+ && !(media_ && media_->IsUDP()) && remote_video_selected_
                              ? media_started_at_ + 2000
                              : 0;
     video_uplink_pending_at_ = 0;
@@ -3179,6 +3200,7 @@ void UrSignalingCall::Impl::StartRenderer() {
                 return;
             const auto started = esp_timer_get_time();
             FireRemoteFrame(rgb565, width, height);
+            remote_frame_seen_.store(true);
             const auto elapsed_ms =
                 (esp_timer_get_time() - started + renderer->LastFrameProcessingUs()) / 1000;
             remote_frame_at_.store(esp_timer_get_time() / 1000);
@@ -3186,6 +3208,11 @@ void UrSignalingCall::Impl::StartRenderer() {
                 remote_video_disabled_.store(true);
         });
     if (renderer_started_) {
+        renderer_started_at_ = esp_timer_get_time() / 1000;
+        ESP_LOGI(kTag, "renderer replay pending sps=%u pps=%u idr=%u",
+                 static_cast<unsigned>(renderer_pending_sps_.size()),
+                 static_cast<unsigned>(renderer_pending_pps_.size()),
+                 static_cast<unsigned>(renderer_pending_idr_.size()));
         /* Start 已置等 IDR 态，按解码顺序回放启动前缓存的首个可解码单元。 */
         if (renderer_pending_sps_.size() > 0) {
             renderer->OnNalu(renderer_pending_sps_.data(), renderer_pending_sps_.size());
@@ -3206,6 +3233,7 @@ void UrSignalingCall::Impl::StopRenderer() {
     renderer_pending_sps_.Reset();
     renderer_pending_pps_.Reset();
     renderer_pending_idr_.Reset();
+    renderer_started_at_ = 0;
     if (!renderer_started_) {
         return;
     }
