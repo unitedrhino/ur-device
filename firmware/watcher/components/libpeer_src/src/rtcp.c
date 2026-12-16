@@ -22,7 +22,10 @@ int rtcp_get_pli(uint8_t* packet, int len, uint32_t ssrc) {
   RtcpHeader* rtcp_header = (RtcpHeader*)packet;
   rtcp_header_init(rtcp_header, RTCP_PSFB, 1);
   rtcp_header->length = htons((len / 4) - 1);
-  memcpy(packet + 8, &ssrc, 4);
+  /* RTCP 媒体源 SSRC 必须按网络字节序写入；Pion 按 MediaSSRC 将 PLI 路由到对应
+   * 视频发送流，按主机小端写会落到不存在的 SSRC 流而被静默丢弃。 */
+  uint32_t media_ssrc = htonl(ssrc);
+  memcpy(packet + 8, &media_ssrc, 4);
 
   return 12;
 }
