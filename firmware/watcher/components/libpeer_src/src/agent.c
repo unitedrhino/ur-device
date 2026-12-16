@@ -43,6 +43,7 @@
 #define AGENT_TURN_IO_SIZE (CONFIG_MTU + 4) /* STUN/ChannelData封装缓冲 */
 
 static void agent_turn_reset(Agent* agent);
+static int agent_turn_release(Agent* agent);
 
 void agent_clear_candidates(Agent* agent) {
   agent_turn_reset(agent);
@@ -77,6 +78,10 @@ int agent_create(Agent* agent) {
 }
 
 void agent_destroy(Agent* agent) {
+  if (agent->turn.enabled && agent->turn.allocated) {
+    /* 尽力同步释放TURN分配，避免同一NAT五元组后续呼叫收到437或占用中继端口。 */
+    (void)agent_turn_release(agent);
+  }
   agent_turn_reset(agent);
   if (agent->udp_sockets[0].fd > 0) {
     udp_socket_close(&agent->udp_sockets[0]);
@@ -252,6 +257,43 @@ static int agent_turn_send_request(Agent* agent, StunMessage* req, StunMessage* 
   return -1;
 }
 
+/* agent_turn_release 发送带LIFETIME=0的Refresh删除当前分配；失败由调用方清理本地。 */
+static int agent_turn_release(Agent* agent) {
+  if (agent == NULL || !agent->turn.enabled || !agent->turn.allocated) {
+    return 0;
+  }
+  for (int attempt = 0; attempt < 2; attempt++) {
+    StunMessage req;
+    StunMessage resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    uint32_t zero_lifetime = 0;
+    stun_msg_create(&req, STUN_METHOD_REFRESH);
+    if (stun_msg_write_attr(&req, STUN_ATTR_TYPE_LIFETIME, 4,
+                            (char*)&zero_lifetime) != 0 ||
+        agent_turn_add_auth(agent, &req) != 0 ||
+        stun_msg_finish(&req, STUN_CREDENTIAL_LONG_TERM, agent->turn.credential,
+                        strlen(agent->turn.credential)) != 0) {
+      return -1;
+    }
+    if (agent_turn_send_request(agent, &req, &resp) != 0) {
+      return -1;
+    }
+    if (resp.stunclass == STUN_CLASS_RESPONSE && resp.stunmethod == STUN_METHOD_REFRESH) {
+      agent->turn.allocated = 0;
+      return 0;
+    }
+    if (resp.stunclass == STUN_CLASS_ERROR) {
+      agent_turn_update_nonce(agent, &resp);
+      if (resp.error_code == 438 || resp.error_code == 401) {
+        continue;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
 static int agent_turn_write_xor_peer(Agent* agent, StunMessage* msg, const Address* peer) {
   uint8_t value[20];
   uint8_t mask[16];
@@ -297,6 +339,7 @@ static int agent_turn_allocate(Agent* agent, const Address* serv_addr, const cha
   StunMessage req;
   StunMessage resp;
   int got_challenge = 0;
+  int reopened_socket = 0;
 
   /* 首次不带凭据请求触发标准401，获取服务器 realm/nonce。 */
   for (int attempt = 0; attempt < AGENT_TURN_MAX_ATTEMPTS && !got_challenge; attempt++) {
@@ -350,6 +393,16 @@ static int agent_turn_allocate(Agent* agent, const Address* serv_addr, const cha
         LOGW("TURN allocate error code=%u", (unsigned)resp.error_code);
         agent_turn_update_nonce(agent, &resp);
         if (resp.error_code == 438) {
+          continue;
+        }
+        if (resp.error_code == 437 && agent->turn.relay_only && !reopened_socket) {
+          /* 上一分配未释放或NAT复用同一5元组时换一个本地UDP端口重新申请。 */
+          reopened_socket = 1;
+          udp_socket_close(&agent->udp_sockets[0]);
+          if (udp_socket_open(&agent->udp_sockets[0], AF_INET, 0) != 0) {
+            LOGW("TURN retry socket reopen failed");
+            return -1;
+          }
           continue;
         }
         return -1;
