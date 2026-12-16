@@ -29,6 +29,14 @@ struct CallUDPAVParameters {
  std::array<std::uint8_t,16> key{}; // 一次性AES密钥，不得写日志。
  std::array<std::uint8_t,8> up{}, down{}; // 独立且不同方向nonce。
 };
+// CallP2PRole 显式指定设备P2P端在当前媒体协商中的SDP角色。
+enum class CallP2PRole { Offerer, Answerer };
+// CallP2PMode 固定本次P2P媒体布局；Voice为单Opus双向轨，Video为H264+Opus双向两轨。
+enum class CallP2PMode { Voice, Video };
+// CallP2PState 反映PeerConnection公开组合状态，Connected要求ICE与DTLS-SRTP均完成。
+enum class CallP2PState { Unavailable, New, Checking, Connected, Disconnected, Failed, Closed };
+// CallP2PStartAuthorization 只有上层接听/协商开始事件后才能传AfterAccept。
+enum class CallP2PStartAuthorization { NotAuthorized, AfterAccept };
 // CallMediaPort 将实际摄像头、麦克风、扬声器与WebRTC端点留给平台驱动。
 class CallMediaPort {
 public:
@@ -37,8 +45,27 @@ public:
     virtual bool available() const { return true; }
     // prepare 在接听请求前预约原资源，ACK期间不能被IPC抢占；失败须回复忙线。
     virtual bool prepare() { return true; }
-    // begin 创建本地媒体意图；SDP候选收集和权限仍异步完成。
+    // begin 创建旧relay本地媒体意图；SDP候选收集和权限仍异步完成。
     virtual bool begin() = 0;
+    // configure_p2p_ice 保存本次授权的单个STUN URL；空值明确选择host-only。
+    virtual bool configure_p2p_ice(std::string_view) { return false; }
+    // configure_p2p_turn_ice 保存本次TURN-only模式的中继URL及会话级短期凭据。
+    virtual bool configure_p2p_turn_ice(std::string_view, std::string_view, std::string_view) {
+        return false;
+    }
+    // begin_p2p 按显式角色创建Peer；必须由信令任务在AfterAccept后调用，answerer提供可信offer。
+    virtual bool begin_p2p(CallP2PMode, CallP2PRole, CallP2PStartAuthorization,
+                           std::string_view = {}) {
+        return false;
+    }
+    // take_p2p_local_description 一次性交出本地SDP视图；有效至close或下一次begin。
+    virtual std::optional<std::string_view> take_p2p_local_description() { return std::nullopt; }
+    // p2p_remote_offer_matches 用于同token重投比对，不把原SDP复制进内部SRAM历史。
+    virtual bool p2p_remote_offer_matches(std::string_view) const { return false; }
+    // p2p_remote_answer_matches 用于offerer同token答复重投比对，不重复应用SDP。
+    virtual bool p2p_remote_answer_matches(std::string_view) const { return false; }
+    // p2p_state 返回PeerConnection公开组合状态；不将SDP生成/交付当作Connected。
+    virtual CallP2PState p2p_state() const { return CallP2PState::Unavailable; }
     // configure_udp_av 只在本人接听后的固定协商中选择UDP；旧HAL默认拒绝。
     virtual bool configure_udp_av(bool enabled) { return !enabled; }
     // apply_udp_av_answer 接受核心已校验的一次性参数，成功安装不代表媒体连通。
@@ -96,6 +123,7 @@ struct HumanCallConfig {
     bool voice_and_video =
         false;             // 宿主显式装配两种通话类型，邀请只在此范围内选择。
     bool udp_only = false; // 人际UDP单协议固件拒绝WebRTC邀请，与AI传输无关。
+    bool p2p = false; // 驱动已实现P2P及其ICE范围时才报告；缺省不声明P2P能力。
 };
 // HumanParticipantTrack
 // 保存公共Track元数据；不是驱动轨、发布/订阅许可或IM话权。
@@ -311,6 +339,22 @@ public:
     bool offer_ready(std::string_view sdp, std::uint64_t now);
     // media_connected 必须基于驱动双向ICE/DTLS事实，接通还需平台事件。
     bool media_connected(std::uint64_t now);
+    // p2p_media_failed 在已声明回退的P2P腿失败时上报平台，不直接结束整通电话。
+    bool p2p_media_failed(std::uint64_t now, std::string_view reason = "transportFailed");
+    // p2p_failure_reportable 只在当前P2P腿允许回退且尚未上报时返回true。
+    bool p2p_failure_reportable() const;
+    // p2p_switching 表示当前正在停止旧P2P并等待平台中继重协商。
+    bool p2p_switching() const { return !switch_id_.empty(); }
+    // p2p_failing 表示本P2P轮已上报失败或正在切换，宿主不得按普通断连直接挂断。
+    bool p2p_failing() const { return failure_reported_ || !switch_id_.empty(); }
+    // p2p_fallback_enabled 表示本次P2P路由允许平台中继回退。
+    bool p2p_fallback_enabled() const { return p2p_selected_ && p2p_fallback_; }
+    // p2p_active 表示当前仍使用端到端P2P媒体路径。
+    bool p2p_active() const { return p2p_selected_; }
+    // media_revision 返回当前已授权的媒体代次，切换中继后递增。
+    std::uint64_t media_revision() const { return media_revision_; }
+    // negotiation_round 每次新媒体协商递增，供宿主复位本地offer/连通旗标。
+    std::uint64_t negotiation_round() const { return negotiation_round_; }
     // control_track
     // 仅报告驱动已执行的配置对应轨暂停／恢复；voice不接受旧mic／camera轨，也不远程开启采集。
     bool control_track(std::string_view track_id, bool paused, std::uint64_t now);
@@ -362,6 +406,11 @@ public:
     // mode 返回已校验邀请选中的通话类型；空闲期为本地缺省，不授予媒体资源。
     HumanCallMode mode() const { return config_.mode; }
     const std::string& session_id() const { return session_; }
+    // p2p_offer_pending 表示接听后Peer已实际生成本地offer，供唯一信令宿主安全取出发送。
+    bool p2p_offer_pending() const {
+        return p2p_selected_ && p2p_role_ == CallP2PRole::Offerer &&
+               state_ == HumanCallState::Negotiating && offer_token_.empty();
+    }
     // active 只表示本腿平台及网络已建立；Voice仍是候选，不代表已取得实际采集／播放焦点。
     bool active() const { return state_ == HumanCallState::Connected; }
     bool track_control_pending() const { return !track_token_.empty(); }
@@ -391,6 +440,9 @@ private:
  // record_endpoint_event 只在预检成功后提交主动事件；不允许外部绕过事务账本。
  bool record_endpoint_event(std::string_view topic, std::string_view body, std::uint64_t now,
                             std::uint64_t wall);
+ // receive_route_switch_notice 严格处理平台P2P切中继的stop/negotiate事件。
+ bool receive_route_switch_notice(const Envelope& message, std::uint64_t now,
+                                  std::uint64_t wall_ms);
  // endpoint_source_busy 避免接续与同腿轨、保持及普通转接并行。
  bool endpoint_source_busy() const;
  // read_endpoint_source_gate 按当前双时钟读取可信宿主，桌面异常或缺口不产生许可。
@@ -586,6 +638,37 @@ private:
     bool established_ = false;                     // 只接受对应水位的建立事件。
     bool selected_udp_av_ = false; // 仅当前严格邀请选择，不从媒体报文推断。
     bool selected_receive_video_ =
-        false;  // 本次原邀请/创建应答是否明确选中独立video-in，不从human用途推断。
+        false; // 本次原邀请/创建应答是否明确选中独立video-in，不从human用途推断。
+    bool p2p_selected_ =
+        false; // 仅本次受信P2P路由选择为true；relay保留旧流程。
+    bool p2p_fallback_ = false; // 本次P2P邀请/选择声明并由平台真实预留中继回退。
+    std::uint64_t media_revision_ = 1; // 当前媒体代次；P2P失败切中继后递增为2。
+    std::uint64_t negotiation_round_ = 0; // 当前媒体协商轮次，供宿主复位本地旗标。
+    bool failure_reported_ = false; // 本P2P轮已向平台上报失败，防止重复请求。
+    std::uint64_t failure_at_ = 0;  // 失败上报发送时刻，用于等待平台切换窗口。
+    bool failure_acked_ = false;    // 平台已受理失败上报并进入切换。
+    std::string failure_token_;     // 在途P2P失败上报token。
+    std::string switch_id_;         // 当前受信路由切换标识。
+    std::string switch_stage_;      // stop表等待双端停流确认，negotiate表重建中继。
+    std::uint64_t switch_previous_revision_ = 0;
+    std::uint64_t switch_target_revision_ = 0;
+    std::uint64_t switch_deadline_ = 0;
+    std::string switch_stop_token_; // 原Peer停止事实请求token。
+    bool switch_stop_sent_ = false;
+    CallP2PRole p2p_role_ =
+        CallP2PRole::Answerer; // 本端平台明确角色，禁止从SDP猜测。
+    std::string p2p_stun_url_; // 空表示平台选择host-only；只保存平台实际返回的单个STUN
+                               // URL。
+    bool p2p_turn_ = false; // 本次P2P是否选择TURN-only中继模式。
+    std::string p2p_turn_url_; // 平台签发的单个TURN URL。
+    std::string p2p_turn_username_; // 会话级TURN临时用户名。
+    std::string p2p_turn_credential_; // 与临时用户名匹配的短期HMAC凭据。
+    std::string
+        p2p_remote_offer_token_; // 已验证对端offer的原请求身份，用于重复去重。
+    std::string p2p_answer_token_; // 主叫上行mediaAnswer请求的同token关联。
+    bool p2p_remote_answer_seen_ =
+        false; // 原offerer应答是否已安装，防止同token替换远端answer。
+    std::string_view
+        p2p_local_answer_; // 借用PeerMedia的PSRAM视图；只在当前Peer关闭前有效。
 };
-}  // namespace ur::device
+} // namespace ur::device

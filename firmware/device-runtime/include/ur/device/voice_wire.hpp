@@ -46,6 +46,7 @@ struct VoiceCapability {
     bool human_call = false; // 实际装配人际通话本地接听驱动。
     bool human_udp_av = false; // 实际装配固定Opus16/JPEG240人际UDP驱动。
     bool human_voice_call = false; // 显式装配人际纯语音，视频能力不隐含此支持。
+    bool human_call_p2p = false; // 显式装配P2P路由、角色与hostOnly/stunOnly配置，缺省保持旧中继语义。
     bool human_video_receive = false; // 独立远端接收能力，仍须本次接收轨授权。
     bool session_sync = false;  // 实际装配同一AI控制连接恢复后才显式声明；缺省维持原断连关闭。
     bool ai_endpoint_handoff = false; // 显式装配本地接听及候选双向焦点屏障，不能自动授旧设备接续能力。

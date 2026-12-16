@@ -135,6 +135,8 @@ private:
     lv_timer_t* direct_repaint_timer_ = nullptr;              // 直写画面周期补刷定时器，防整屏重绘后黑屏。
     std::atomic<bool> frame_scheduled_{false};           // 是否已有一次上屏转主任务在途。
     std::uint32_t displayed_frames_ = 0;                 // 当前通话窗口已交给LVGL的帧数。
+    std::uint32_t received_frames_ = 0;                  // 本次通话收到的远端帧数，用于每通话首帧取证。
+    std::uint32_t shown_frames_ = 0;                     // 本次通话完成上屏的远端帧数，用于每通话首帧取证。
     std::uint32_t dropped_frames_ = 0;                   // 待上屏槽已有最新帧时丢弃的重复拷贝数。
     std::int64_t display_rate_started_us_ = 0;           // 当前显示帧率统计窗口起点。
     std::atomic<int> ui_state_{static_cast<int>(UrSignalingCall::UiState::Hidden)};  // 页面粗状态。

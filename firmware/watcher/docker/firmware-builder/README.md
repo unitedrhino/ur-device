@@ -6,11 +6,15 @@ derives the OTA-reported board type from the selected board's `config.json`.
 
 ## Build the image
 
+Run these commands from the `firmware/` directory. The build context includes
+both `watcher/` and its sibling `device-runtime/`; the Dockerfile ignore file
+keeps generated and downloaded build state out while retaining local components.
+
 ```bash
 docker build \
   --platform linux/arm64 \
   --build-arg FIRMWARE_SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -f docker/firmware-builder/Dockerfile \
+  -f watcher/docker/firmware-builder/Dockerfile \
   -t xiaozhi/firmware-builder:idf61-arm64 .
 ```
 

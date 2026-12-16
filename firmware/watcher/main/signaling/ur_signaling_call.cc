@@ -13,6 +13,8 @@
  * 排列顺序：Impl（数据与声明）→ PeerMedia（媒体端口实现）→ Impl 方法定义。 */
 #include "ur_signaling_call.h"
 #include "ur_signaling_call_poll.h"
+#include "ur_signaling_call_p2p.h"
+#include "ur_signaling_call_sdp.h"
 #include "ur_signaling_pending_tombstones.h"
 
 #include "application.h"
@@ -197,6 +199,41 @@ public:
         size_ = len;
         return true;
     }
+    /* AssignValidatedP2POffer 在PSRAM中复制已校验offer并保留C字符串终止字节。 */
+    bool AssignValidatedP2POffer(std::string_view sdp, ur::device::call_sdp::MediaMode mode) {
+        Reset();
+        if (!ur::device::call_sdp::ValidateP2PRemoteOffer(sdp, mode))
+            return false;
+        void* memory = heap_caps_malloc(sdp.size() + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == nullptr)
+            return false;
+        if (!ur::device::call_sdp::CopyValidatedP2PRemoteOffer(
+                sdp, static_cast<char*>(memory), sdp.size() + 1)) {
+            heap_caps_free(memory);
+            return false;
+        }
+        data_ = static_cast<std::uint8_t*>(memory);
+        size_ = sdp.size();
+        return true;
+    }
+    /* AssignP2PLocalDescription 有界复制本地SDP并补齐libpeer H264 FU-A协商参数。 */
+    bool AssignP2PLocalDescription(const char* sdp, ur::device::call_sdp::MediaMode mode) {
+        Reset();
+        std::size_t output_size = 0;
+        if (!ur::device::call_p2p::P2PLocalDescriptionSize(sdp, mode, &output_size))
+            return false;
+        void* memory = heap_caps_malloc(output_size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == nullptr)
+            return false;
+        if (!ur::device::call_p2p::CopyP2PLocalDescription(
+                sdp, mode, static_cast<char*>(memory), output_size + 1, &output_size)) {
+            heap_caps_free(memory);
+            return false;
+        }
+        data_ = static_cast<std::uint8_t*>(memory);
+        size_ = output_size;
+        return true;
+    }
     /* Reset 立即释放 PSRAM；幂等。 */
     void Reset() {
         if (data_ != nullptr) {
@@ -228,6 +265,7 @@ public:
         kUiToggleMic = 4,
         kUiToggleCamera = 5,
         kUiDial = 6,  // 已授权设备目标的主动呼叫，和来电操作共用任务队列。
+        kUiSimulateP2PFailure = 7,  // 仅串口验收触发P2P失败上报，不授予额外媒体。
     };
     /* QueuedUiCommand 将投递时的来电代次与动作一起交给信令线程。 */
     struct QueuedUiCommand {
@@ -356,6 +394,7 @@ private:
     std::uint64_t playback_epoch_ = 0;
     std::uint64_t epoch_counter_ = 0;
     std::uint64_t ice_down_since_ = 0;
+    std::uint64_t negotiation_round_ = 0;  // 当前媒体协商轮次，变更时复位offer/连通旗标。
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
     bool renderer_started_ = false;
     bool remote_video_selected_ = false;  // 只由严格邀请中的video-in轨启用，三轨通话保持关闭。
@@ -363,7 +402,16 @@ private:
     bool remote_video_pause_sent_ = false;             // 平台停止原接收轨的控制只交付一次。
     std::atomic<bool> remote_video_disabled_{false};   // 连续慢帧或音频缺帧后本次通话永久停显。
     std::atomic<std::uint64_t> remote_frame_at_{0};    // 最近交给UI的新帧，用于500ms过期清屏。
+    std::atomic<bool> remote_frame_seen_{false};       // 本次通话是否已呈现过远端真实帧。
+    std::atomic<std::uint64_t> first_frame_at_{0};      // 首帧解码回调时刻，给UI留出真实呈现窗口。
+    std::atomic<int> renderer_rx_logs_{0};             // 下行视频NALU取证日志节流计数。
+    std::uint64_t renderer_started_at_ = 0;            // 渲染器实际启动时刻，用于首帧观察宽限。
     ur::device::RemoteVideoGate remote_video_gate_;    // 解码线程内使用；启动线程前重置。
+    /* 渲染器错峰启动前缓存最近参数集与IDR：首帧常早于+2s到达，
+     * 缓存后在 Start 时回放，避免只能等待 PLI 触发对端重建。 */
+    PsramBuffer renderer_pending_sps_;
+    PsramBuffer renderer_pending_pps_;
+    PsramBuffer renderer_pending_idr_;
     std::uint64_t media_started_at_ = 0;               // 音频预热窗口起点，避免刚接通误停显。
     std::uint64_t audio_capture_at_ = 0;               // 最近成功发送的麦克风帧，信令任务内更新。
     /* 下行解码器延后启动时刻：先让相机上行完成首批 SPI DMA 分配。 */
@@ -470,6 +518,7 @@ class UrSignalingCall::Impl::PeerMedia final : public ur::device::CallMediaPort 
 public:
     /* PeerState 镜像 libpeer ICE 连接状态，供 connected() 查询。 */
     enum class PeerState { kIdle, kConnecting, kConnected, kFailed };
+    enum class P2PRole { kNone, kOfferer, kAnswerer };
 
     explicit PeerMedia(Impl& owner) : owner_(owner) {}
     ~PeerMedia() override { close(); }
@@ -545,6 +594,100 @@ public:
         if (udp_mode_)
             return true;
         return OpenPeer();
+    }
+    // configure_p2p_ice 在信令任务中保存获准的单个STUN URL；空字符串表示host-only。
+    bool configure_p2p_ice(std::string_view ice_server_url) override {
+        if (!engaged_ || pc_ != nullptr || udp_mode_ || p2p_role_ != P2PRole::kNone)
+            return false;
+        return p2p_ice_.Configure(ice_server_url);
+    }
+    // configure_p2p_turn_ice 在信令任务中保存turnOnly模式的TURN URL及短期凭据。
+    bool configure_p2p_turn_ice(std::string_view turn_url, std::string_view username,
+                                std::string_view credential) override {
+        if (!engaged_ || pc_ != nullptr || udp_mode_ || p2p_role_ != P2PRole::kNone)
+            return false;
+        return p2p_ice_.ConfigureTurn(turn_url, username, credential);
+    }
+    // BeginP2POffer 按显式语音/视频模式，仅在上层接听授权后创建offer Peer。
+    bool BeginP2POffer(bool start_authorized, ur::device::CallP2PMode mode) {
+        if (!start_authorized || !engaged_ || owner_.voice_call_ != (mode == ur::device::CallP2PMode::Voice) ||
+            pc_ != nullptr || udp_mode_ || !p2p_ice_.configured() ||
+            p2p_role_ != P2PRole::kNone)
+            return false;
+        p2p_mode_ = mode;
+        p2p_role_ = P2PRole::kOfferer;
+        if (begin())
+            return true;
+        p2p_role_ = P2PRole::kNone;
+        return false;
+    }
+    // BeginP2PAnswer 按显式模式有界保存可信offer并创建answer Peer。
+    bool BeginP2PAnswer(bool start_authorized, ur::device::CallP2PMode mode,
+                        std::string_view remote_offer) {
+        if (!start_authorized || !engaged_ || owner_.voice_call_ != (mode == ur::device::CallP2PMode::Voice) ||
+            pc_ != nullptr || udp_mode_ || !p2p_ice_.configured() ||
+            p2p_role_ != P2PRole::kNone ||
+            !remote_offer_sdp_.AssignValidatedP2POffer(
+                remote_offer, mode == ur::device::CallP2PMode::Voice
+                                  ? ur::device::call_sdp::MediaMode::Voice
+                                  : ur::device::call_sdp::MediaMode::Video))
+            return false;
+        p2p_mode_ = mode;
+        p2p_role_ = P2PRole::kAnswerer;
+        if (begin())
+            return true;
+        p2p_role_ = P2PRole::kNone;
+        remote_offer_sdp_.Reset();
+        return false;
+    }
+    // begin_p2p 将共享媒体端口角色映射到PeerMedia专用入口，不接受未授权的提前启动。
+    bool begin_p2p(ur::device::CallP2PMode mode, ur::device::CallP2PRole role,
+                   ur::device::CallP2PStartAuthorization authorization,
+                   std::string_view remote_offer = {}) override {
+        if (authorization != ur::device::CallP2PStartAuthorization::AfterAccept)
+            return false;
+        if (role == ur::device::CallP2PRole::Offerer)
+            return remote_offer.empty() && BeginP2POffer(true, mode);
+        if (role == ur::device::CallP2PRole::Answerer)
+            return BeginP2PAnswer(true, mode, remote_offer);
+        return false;
+    }
+    // take_p2p_local_description 一次性导出本地offer或answer，调用者必须及时复制。
+    std::optional<std::string_view> take_p2p_local_description() override {
+        if (p2p_role_ == P2PRole::kNone || p2p_sdp_taken_ || p2p_local_sdp_.size() == 0)
+            return std::nullopt;
+        p2p_sdp_taken_ = true;
+        return std::string_view(reinterpret_cast<const char*>(p2p_local_sdp_.data()),
+                                p2p_local_sdp_.size());
+    }
+    // p2p_remote_offer_matches 对照本次PSRAM原文，避免共享状态机复制大SDP到内部SRAM。
+    bool p2p_remote_offer_matches(std::string_view remote_offer) const override {
+        return remote_offer_sdp_.size() == remote_offer.size() &&
+               std::memcmp(remote_offer_sdp_.data(), remote_offer.data(), remote_offer.size()) == 0;
+    }
+    // p2p_remote_answer_matches 对照PSRAM应答原文，重复answer不重复设置Peer。
+    bool p2p_remote_answer_matches(std::string_view remote_answer) const override {
+        return answer_sdp_.size() == remote_answer.size() &&
+               std::memcmp(answer_sdp_.data(), remote_answer.data(), remote_answer.size()) == 0;
+    }
+    // p2p_state 只把PeerConnection组合状态映射到共享接口，不推断候选已选或媒体已启动。
+    ur::device::CallP2PState p2p_state() const override {
+        if (!p2p_ice_.configured())
+            return ur::device::CallP2PState::Unavailable;
+        if (pc_ == nullptr)
+            return ur::device::CallP2PState::New;
+        static const ur::device::call_p2p::PeerApi api = {
+            peer_connection_set_remote_description, peer_connection_create_offer,
+            peer_connection_create_answer, peer_connection_get_state};
+        switch (ur::device::call_p2p::TransportState(pc_, api)) {
+            case PEER_CONNECTION_NEW: return ur::device::CallP2PState::New;
+            case PEER_CONNECTION_CHECKING: return ur::device::CallP2PState::Checking;
+            case PEER_CONNECTION_CONNECTED: return ur::device::CallP2PState::Connected;
+            case PEER_CONNECTION_DISCONNECTED: return ur::device::CallP2PState::Disconnected;
+            case PEER_CONNECTION_FAILED: return ur::device::CallP2PState::Failed;
+            case PEER_CONNECTION_CLOSED: return ur::device::CallP2PState::Closed;
+            default: return ur::device::CallP2PState::Failed;
+        }
     }
     // configure_udp_av 只接受本次本地接听后选择，旧WebRTC仍走原Peer。
     bool configure_udp_av(bool enabled) override {
@@ -803,11 +946,17 @@ public:
         engaged_ = false;
         offer_sdp_.Reset();
         answer_sdp_.Reset();
+        p2p_local_sdp_.Reset();
+        remote_offer_sdp_.Reset();
         offer_taken_ = false;
+        p2p_sdp_taken_ = false;
         if (pc_ != nullptr) {
             peer_connection_destroy(pc_);
             pc_ = nullptr;
         }
+        p2p_ice_.Clear();
+        p2p_role_ = P2PRole::kNone;
+        p2p_mode_ = ur::device::CallP2PMode::Video;
         downlink_.clear();
         decode_in_.clear();
         decode_in_.shrink_to_fit();
@@ -847,20 +996,10 @@ public:
         const auto receive_started = esp_timer_get_time();  // 首次空收包等待也占本轮预算。
         PollPeerOnce();
         if (peer_connection_get_state(pc_) == PEER_CONNECTION_CONNECTED) {
-            // 先领取突发中的控制包；编解码工作后置，采集预算仍覆盖同等长度的媒体突发。
-            // 已连接时由PollPeerOnce禁用短等待；所有排空尝试仍共用10ms预算。
-            for (int drain = 1; drain < 8 && state_ == PeerState::kConnected &&
-                                esp_timer_get_time() - receive_started < 10000; ++drain)
-                PollPeerOnce();
-            for (int frame = 0; frame < 8 && state_ == PeerState::kConnected; ++frame) {
-                // 编码之间继续排最多四包，避免音视频突发填满六包邮箱并挤掉STUN。
-                for (int drain = 0; drain < 4 && state_ == PeerState::kConnected; ++drain)
-                    PollPeerOnce();
-                PumpCapture();
-                PumpPlayback(4);
-            }
-            /* 下行解码器等 IDR 期间的 PLI 请求：libpeer 单线程模型内发送，
-             * 平台侧桥已装配设备 PLI → 浏览器 RequestKeyFrame 的转发。 */
+            /* 下行解码器等 IDR 期间的 PLI 请求必须紧跟首轮收包发出：
+             * 若排在音频泵之后，单轮 Poll 的采集/播放耗时会把关键帧请求延后，
+             * 远端重建编码器后仍可能在音频优先停显窗口内来不及出帧。
+             * libpeer 单线程模型内发送，平台侧桥转发到浏览器/对端关键帧请求。 */
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
             auto* renderer = ur::device::GetCallVideoRenderer();
             if (renderer != nullptr && renderer->TakeKeyframeRequest()) {
@@ -875,6 +1014,18 @@ public:
                 }
             }
 #endif
+            // 先领取突发中的控制包；编解码工作后置，采集预算仍覆盖同等长度的媒体突发。
+            // 已连接时由PollPeerOnce禁用短等待；所有排空尝试仍共用10ms预算。
+            for (int drain = 1; drain < 8 && state_ == PeerState::kConnected &&
+                                esp_timer_get_time() - receive_started < 10000; ++drain)
+                PollPeerOnce();
+            for (int frame = 0; frame < 8 && state_ == PeerState::kConnected; ++frame) {
+                // 编码之间继续排最多四包，避免音视频突发填满六包邮箱并挤掉STUN。
+                for (int drain = 0; drain < 4 && state_ == PeerState::kConnected; ++drain)
+                    PollPeerOnce();
+                PumpCapture();
+                PumpPlayback(4);
+            }
         }
         PumpPlayback(8);
 #if CONFIG_UR_AI_SIGNALING_H264_UPLINK
@@ -1621,12 +1772,24 @@ private:
             jpeg_output_->ProtectAudio();
 #endif
     }
-    /* OpenPeer 创建 Peer（STUN 与 aiVision 复用同一可达配置）并生成 offer。 */
+    /* OpenPeer 按当前角色创建WebRTC Peer；旧relay沿用既有STUN，P2P只用获准配置。 */
     bool OpenPeer() {
-        static const char* kStunUrls[] = {"stun:stun.miwifi.com:3478"};
+        static const char* kRelayStunUrl = "stun:stun.miwifi.com:3478";
         PeerConfiguration config = {};
-        for (std::size_t i = 0; i < sizeof(kStunUrls) / sizeof(kStunUrls[0]); ++i) {
-            config.ice_servers[i].urls = kStunUrls[i];
+        if (p2p_role_ == P2PRole::kNone) {
+            config.ice_servers[0].urls = kRelayStunUrl;
+        } else {
+            if (!p2p_ice_.configured())
+                return false;
+            if (p2p_ice_.turn_only()) {
+                /* turnOnly仅收集TURN中继候选，凭据借自IceConfiguration直到Peer销毁。 */
+                config.ice_servers[0].urls = p2p_ice_.ice_url();
+                config.ice_servers[0].username = p2p_ice_.username();
+                config.ice_servers[0].credential = p2p_ice_.credential();
+                config.ice_relay_only = 1;
+            } else {
+                config.ice_servers[0].urls = p2p_ice_.stun_url();  // nullptr表示明确host-only。
+            }
         }
         config.audio_codec = CODEC_OPUS;
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
@@ -1650,16 +1813,56 @@ private:
             return false;
         }
         peer_connection_oniceconnectionstatechange(pc_, &PeerMedia::OnIceState);
-        /* 上游 agent 候选同步收集，create_offer 返回完整 SDP（iceMode=complete 语义）。 */
-        const char* offer = peer_connection_create_offer(pc_);
-        if (offer == nullptr) {
+        const char* local_sdp = nullptr;
+        if (p2p_role_ != P2PRole::kNone) {
+            static const ur::device::call_p2p::PeerApi api = {
+                peer_connection_set_remote_description, peer_connection_create_offer,
+                peer_connection_create_answer, peer_connection_get_state};
+            const auto role = p2p_role_ == P2PRole::kAnswerer
+                                  ? ur::device::call_p2p::Role::Answerer
+                                  : ur::device::call_p2p::Role::Offerer;
+            const auto mode = p2p_mode_ == ur::device::CallP2PMode::Voice
+                                  ? ur::device::call_sdp::MediaMode::Voice
+                                  : ur::device::call_sdp::MediaMode::Video;
+            const auto* remote_data = remote_offer_sdp_.data();
+            const std::string_view remote_offer =
+                p2p_role_ == P2PRole::kAnswerer
+                    ? std::string_view(reinterpret_cast<const char*>(remote_data),
+                                        remote_offer_sdp_.size())
+                    : std::string_view();
+            const bool started = ur::device::call_p2p::BeginDescription(
+                pc_, mode, role, true, remote_offer, const_cast<char*>(
+                    reinterpret_cast<const char*>(remote_data)), remote_offer_sdp_.size() + 1,
+                api, &local_sdp);
+            if (!started) {
+                ESP_LOGE(kTag, "call P2P local description creation failed role=%d",
+                         static_cast<int>(p2p_role_));
+                close();
+                return false;
+            }
+            if (!p2p_local_sdp_.AssignP2PLocalDescription(local_sdp, mode)) {
+                ESP_LOGE(kTag, "call P2P local SDP is unterminated or allocation failed");
+                close();
+                return false;
+            }
+            p2p_sdp_taken_ = false;
+            ESP_LOGI(kTag, "call P2P local %s ready (%u bytes, ice=%s)",
+                     p2p_role_ == P2PRole::kOfferer ? "offer" : "answer",
+                     static_cast<unsigned>(p2p_local_sdp_.size()),
+                     p2p_ice_.turn_only() ? "turn-only"
+                     : (p2p_ice_.stun_url() == nullptr ? "host-only" : "stun"));
+            return true;
+        }
+        /* Relay offer保持原实现与默认STUN，完整候选由create_offer同步收集。 */
+        local_sdp = peer_connection_create_offer(pc_);
+        if (local_sdp == nullptr) {
             ESP_LOGE(kTag, "call create_offer failed");
             close();
             return false;
         }
-        const std::size_t offer_len = std::strlen(offer);
+        const std::size_t offer_len = std::strlen(local_sdp);
         /* offer SDP 可达数 KB，拷入 PSRAM，避免内部 SRAM 峰值被 SDP 吃掉。 */
-        if (!offer_sdp_.Assign(offer, offer_len)) {
+        if (!offer_sdp_.Assign(local_sdp, offer_len)) {
             ESP_LOGE(kTag, "call offer psram alloc failed (%d bytes)", static_cast<int>(offer_len));
             close();
             return false;
@@ -1703,8 +1906,41 @@ private:
     static void OnVideoTrack(uint8_t* data, size_t size, void* userdata) {
         auto* self = static_cast<PeerMedia*>(userdata);
         if (data == nullptr || size == 0 || !self->owner_.remote_video_selected_ ||
-            self->owner_.remote_video_disabled_.load() || !self->owner_.renderer_started_) {
+            self->owner_.remote_video_disabled_.load()) {
             return;
+        }
+        int type = -1;
+        if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1) {
+            type = data[3] & 0x1F;
+        } else if (size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
+                   data[3] == 1) {
+            type = data[4] & 0x1F;
+        }
+        if (!self->owner_.renderer_started_) {
+            /* 仅缓存 SPS/PPS/IDR，P 帧在等 IDR 期间无意义；渲染器未安排启动
+             * （如语音通话或旧路径）时不缓存。 */
+            if (self->owner_.renderer_start_at_ == 0 || size > 65536) {
+                return;
+            }
+            if ((type == 5 || type == 7 || type == 8) &&
+                self->owner_.renderer_rx_logs_.fetch_add(1, std::memory_order_relaxed) < 12) {
+                ESP_LOGI(kTag, "renderer pending nalu type=%d size=%u", type,
+                         static_cast<unsigned>(size));
+            }
+            if (type == 7) {
+                /* 新参数集意味着新序列，旧 IDR 不再匹配。 */
+                self->owner_.renderer_pending_sps_.Assign(data, size);
+                self->owner_.renderer_pending_idr_.Reset();
+            } else if (type == 8) {
+                self->owner_.renderer_pending_pps_.Assign(data, size);
+            } else if (type == 5) {
+                self->owner_.renderer_pending_idr_.Assign(data, size);
+            }
+            return;
+        }
+        if (self->owner_.renderer_rx_logs_.fetch_add(1, std::memory_order_relaxed) < 12) {
+            ESP_LOGI(kTag, "renderer rx nalu type=%d size=%u", type,
+                     static_cast<unsigned>(size));
         }
         auto* renderer = ur::device::GetCallVideoRenderer();
         if (renderer != nullptr) {
@@ -1860,9 +2096,15 @@ private:
     PeerState state_ = PeerState::kIdle;
     bool engaged_ = false;
     bool offer_taken_ = false;
-    /* offer_sdp_/answer_sdp_ 为 SDP 大缓冲（PSRAM），生命周期随本端口。 */
+    P2PRole p2p_role_ = P2PRole::kNone;  // 仅显式P2P begin入口设置。
+    ur::device::CallP2PMode p2p_mode_ = ur::device::CallP2PMode::Video;  // 仅本腿已校验模式。
+    bool p2p_sdp_taken_ = false;         // 本地P2P描述一次性交付状态。
+    ur::device::call_p2p::IceConfiguration p2p_ice_;  // URL字符串至少存活到Peer销毁。
+    /* Relay与P2P SDP大缓冲（PSRAM），生命周期随本端口。 */
     PsramBuffer offer_sdp_;
     PsramBuffer answer_sdp_;
+    PsramBuffer remote_offer_sdp_;
+    PsramBuffer p2p_local_sdp_;
     /* downlink_ 缓存下行 opus 帧（回调写入 PSRAM，poll 消费）。 */
     std::deque<PsramBuffer> downlink_;
 #if CONFIG_UR_CALL_AUDIO_TRACE
@@ -2244,13 +2486,25 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
         remote_video_pause_sent_ = true;
 #endif
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+    /* 首帧观察宽限：对端关键帧重建与发送可能晚于渲染器启动，此时若因单次
+     * 120ms 音频采集抖动就永久停显，会双向都黑屏；仅在尚未呈现任何远端帧时
+     * 给 PLI/IDR 一个有限窗口，呈现后立即恢复音频优先停显。 */
+    const auto media_now = static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
+    // 首帧前保留宽限（含渲染器尚未启动期），避免中继PLI重建或首帧解码瞬时资源波动先停显；
+    // 首帧回调后再给UI一个固定呈现窗口，确保音频优先停显前至少有真实远端帧上屏。
+    const bool first_frame_grace =
+        media_active_ && !remote_frame_seen_.load() &&
+        (renderer_started_at_ == 0 || media_now < renderer_started_at_ + 10000);
+    const auto first_frame_at = first_frame_at_.load();
+    const bool first_frame_present_grace =
+        first_frame_at != 0 && media_now < first_frame_at + 200;
+    const bool hide_deferred = first_frame_grace || first_frame_present_grace;
     // UDP AV 的 JPEG 解码器自带独立慢帧门；音频采集窗口只约束共享CPU的WebRTC渲染器，
     // 避免UDP音频启动爬坡把本地屏幕误停显。
     if (media_active_ && media_ && !media_->IsUDP()) {
         const auto audio_frames = media_->AudioUpFrames();
-        if (audio_capture_gate_.overloaded(esp_timer_get_time() / 1000, audio_frames,
-                                           mic_paused_) &&
-            !remote_video_disabled_.exchange(true))
+        if (audio_capture_gate_.overloaded(media_now, audio_frames, mic_paused_) &&
+            !hide_deferred && !remote_video_disabled_.exchange(true))
             ESP_LOGW(kTag, "remote video disabled audio gate frames=%u", audio_frames);
     }
 #if CONFIG_UR_AI_SIGNALING_H264_UPLINK
@@ -2258,10 +2512,10 @@ void UrSignalingCall::Impl::Poll(std::uint64_t now, std::uint64_t wall) {
         video_->PrioritizeAudio();
 #endif
     if (media_active_ && renderer_started_) {
-        const auto media_now = static_cast<std::uint64_t>(esp_timer_get_time() / 1000);
-        if ((!mic_paused_ && media_now > media_started_at_ + 3000 &&
-             media_now > audio_capture_at_ + 120) ||
-            heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192)
+        if (!hide_deferred &&
+            ((!mic_paused_ && media_now > media_started_at_ + 3000 &&
+              media_now > audio_capture_at_ + 120) ||
+             heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 8192))
             remote_video_disabled_.store(true);  // 音频先行，收画面不能阻塞麦克风采集。
         auto last_frame = remote_frame_at_.load();
         if (remote_video_disabled_.load()) {
@@ -2339,6 +2593,8 @@ bool UrSignalingCall::Impl::EnsureLeg(std::uint64_t now, bool outgoing_voice) {
 #if CONFIG_UR_HUMAN_CALL_UDP_AV
     config.udp_av = true;
     config.udp_only = true;
+#else
+    config.p2p = true;
 #endif
     client_.reset(new (std::nothrow)
                       ur::device::HumanCallClient(*port_, *media_, identity_, instance_, config));
@@ -2378,6 +2634,7 @@ void UrSignalingCall::Impl::TeardownLeg() {
     offer_sent_ = connected_reported_ = media_active_ = false;
     mic_paused_ = camera_paused_ = false;
     ice_down_since_ = 0;
+    negotiation_round_ = 0;
     leg_started_ms_ = 0;
     last_client_state_ = ur::device::HumanCallState::Idle;
     /* 异常并存时也须保留等待邀请的终态，不能让旧邀请因销毁腿而复活。 */
@@ -2727,46 +2984,16 @@ void UrSignalingCall::Impl::ApplyUiCommand(int command, std::uint64_t now) {
                 NotifyTrackState();
             }
             break;
+        case kUiSimulateP2PFailure:
+            if (client_->p2p_active() && client_->p2p_failure_reportable()) {
+                if (client_->p2p_media_failed(now, "iceDisconnected"))
+                    ESP_LOGW(kTag, "serial simulated p2p failure reported");
+                else
+                    ESP_LOGW(kTag, "serial simulated p2p failure rejected");
+            }
+            break;
         default:
             break;
-    }
-}
-
-void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
-    if (client_ == nullptr || media_ == nullptr) {
-        return;
-    }
-    const auto state = client_->state();
-    if (state == ur::device::HumanCallState::Negotiating && !offer_sent_) {
-        const auto offer = media_->TakeOffer();
-        if (offer.has_value()) {
-            offer_sent_ = true;
-#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
-            /* 视频通话才要求视频m-line；纯语音SDP和UDP固定格式由人际核心按邀请类型校验。 */
-            if (!voice_call_ && !media_->IsUDP() &&
-                offer->find("m=video ") == std::string::npos) {
-                ESP_LOGE(kTag, "call offer lacks video m-line; ending leg");
-                client_->end(now);
-                return;
-            }
-#endif
-            if (!client_->offer_ready(*offer, now)) {
-                ESP_LOGW(kTag, "offer_ready rejected");
-            }
-        }
-    }
-    if (state == ur::device::HumanCallState::ConnectingMedia && media_->connected() &&
-        !connected_reported_) {
-        connected_reported_ = true;
-        StartMedia();
-        if (!client_->media_connected(now)) {
-            ESP_LOGW(kTag, "media_connected rejected");
-        }
-        return;
-    }
-    if (connected_reported_ && media_->connected() && !media_active_) {
-        /* ICE 短暂断开后再次连通：恢复本地采集与渲染（看门狗未触发挂断时）。 */
-        StartMedia();
     }
 }
 
@@ -2781,11 +3008,15 @@ void UrSignalingCall::Impl::WatchIceDrop(std::uint64_t now) {
             if (ice_down_since_ == 0) {
                 ice_down_since_ = now;
                 StopMedia();
-            } else if (now - ice_down_since_ >= kIceDropHangupMs) {
+            } else if (now - ice_down_since_ >= kIceDropHangupMs &&
+                       !client_->p2p_failing()) {
                 ESP_LOGW(kTag, "ice dropped over %llu ms; hanging up",
                          static_cast<unsigned long long>(kIceDropHangupMs));
                 ice_down_since_ = 0;
                 client_->end(now);
+            } else if (now - ice_down_since_ >= 500 && client_->p2p_failure_reportable()) {
+                if (client_->p2p_media_failed(now, "iceDisconnected"))
+                    ESP_LOGW(kTag, "p2p ice disconnected; reported for relay fallback");
             }
         }
     } else {
@@ -2856,6 +3087,73 @@ void UrSignalingCall::Impl::RecoverIfFailed(std::uint64_t now) {
     }
 }
 
+void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
+    if (client_ == nullptr || media_ == nullptr) {
+        return;
+    }
+    const auto round = client_->negotiation_round();
+    if (round != negotiation_round_) {
+        negotiation_round_ = round;
+        ESP_LOGI(kTag, "human media round=%llu revision=%llu p2p=%d",
+                 static_cast<unsigned long long>(round),
+                 static_cast<unsigned long long>(client_->media_revision()),
+                 client_->p2p_active() ? 1 : 0);
+        offer_sent_ = false;
+        connected_reported_ = false;
+        ice_down_since_ = 0;
+        leg_started_ms_ = now;
+    }
+    const auto state = client_->state();
+    if (client_->p2p_failure_reportable()) {
+        const auto p2p_state = media_->p2p_state();
+        if (p2p_state == ur::device::CallP2PState::Failed ||
+            p2p_state == ur::device::CallP2PState::Closed ||
+            p2p_state == ur::device::CallP2PState::Disconnected) {
+            if (client_->p2p_media_failed(now, "transportFailed"))
+                ESP_LOGW(kTag, "p2p failure reported; waiting relay fallback");
+        } else if (state == ur::device::HumanCallState::Connected && !media_->connected()) {
+            if (ice_down_since_ == 0) {
+                ice_down_since_ = now;
+                StopMedia();
+            } else if (now - ice_down_since_ >= 500 &&
+                       client_->p2p_media_failed(now, "iceDisconnected")) {
+                ESP_LOGW(kTag, "p2p ice disconnected; reported for relay fallback");
+            }
+        }
+    }
+    if (state == ur::device::HumanCallState::Negotiating && !offer_sent_) {
+        const auto offer = client_->p2p_offer_pending() ? media_->take_p2p_local_description()
+                                                       : media_->TakeOffer();
+        if (offer.has_value()) {
+            offer_sent_ = true;
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+            /* 视频通话才要求视频m-line；纯语音SDP和UDP固定格式由人际核心按邀请类型校验。 */
+            if (!voice_call_ && !media_->IsUDP() &&
+                offer->find("m=video ") == std::string::npos) {
+                ESP_LOGE(kTag, "call offer lacks video m-line; ending leg");
+                client_->end(now);
+                return;
+            }
+#endif
+            if (!client_->offer_ready(*offer, now)) {
+                ESP_LOGW(kTag, "offer_ready rejected");
+            }
+        }
+    }
+    if (state == ur::device::HumanCallState::ConnectingMedia && media_->connected() &&
+        !connected_reported_) {
+        connected_reported_ = true;
+        StartMedia();
+        if (!client_->media_connected(now)) {
+            ESP_LOGW(kTag, "media_connected rejected");
+        }
+        return;
+    }
+    if (connected_reported_ && media_->connected() && !media_active_) {
+        /* ICE 短暂断开后再次连通：恢复本地采集与渲染（看门狗未触发挂断时）。 */
+        StartMedia();
+    }
+}
 // StartMedia 接管本次通话的采集和播放，并按需启动视频；重复启动或缺少PCM桥时直接返回。
 void UrSignalingCall::Impl::StartMedia() {
     if (media_active_ || pcm_ == nullptr) {
@@ -2873,6 +3171,10 @@ void UrSignalingCall::Impl::StartMedia() {
     // 先完成相机DMA分配，错峰启动对端画面；慢帧和音频缺帧由Poll停显。
     media_started_at_ = audio_capture_at_ = esp_timer_get_time() / 1000;
     remote_video_disabled_.store(false);
+    remote_frame_seen_.store(false);
+    first_frame_at_.store(0);
+    renderer_rx_logs_.store(0);
+    renderer_started_at_ = 0;
     audio_capture_gate_ = {};
     remote_video_pause_sent_ = false;
     remote_frame_at_.store(0);
@@ -2890,6 +3192,9 @@ void UrSignalingCall::Impl::StartMedia() {
         }
     } else if (!voice_call_)
         StartVideoUplink();
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
     renderer_start_at_ = !voice_call_ && !(media_ && media_->IsUDP()) && remote_video_selected_
                              ? media_started_at_ + 2000
                              : 0;
@@ -2962,15 +3267,42 @@ void UrSignalingCall::Impl::StartRenderer() {
                 return;
             const auto started = esp_timer_get_time();
             FireRemoteFrame(rgb565, width, height);
+            const auto frame_now = esp_timer_get_time() / 1000;
+            if (!remote_frame_seen_.exchange(true))
+                first_frame_at_.store(frame_now);
             const auto elapsed_ms =
                 (esp_timer_get_time() - started + renderer->LastFrameProcessingUs()) / 1000;
-            remote_frame_at_.store(esp_timer_get_time() / 1000);
+            remote_frame_at_.store(frame_now);
             if (!remote_video_gate_.completed(esp_timer_get_time() / 1000, elapsed_ms))
                 remote_video_disabled_.store(true);
         });
+    if (renderer_started_) {
+        renderer_started_at_ = esp_timer_get_time() / 1000;
+        ESP_LOGI(kTag, "renderer replay pending sps=%u pps=%u idr=%u",
+                 static_cast<unsigned>(renderer_pending_sps_.size()),
+                 static_cast<unsigned>(renderer_pending_pps_.size()),
+                 static_cast<unsigned>(renderer_pending_idr_.size()));
+        /* Start 已置等 IDR 态，按解码顺序回放启动前缓存的首个可解码单元。 */
+        if (renderer_pending_sps_.size() > 0) {
+            renderer->OnNalu(renderer_pending_sps_.data(), renderer_pending_sps_.size());
+        }
+        if (renderer_pending_pps_.size() > 0) {
+            renderer->OnNalu(renderer_pending_pps_.data(), renderer_pending_pps_.size());
+        }
+        if (renderer_pending_idr_.size() > 0) {
+            renderer->OnNalu(renderer_pending_idr_.data(), renderer_pending_idr_.size());
+        }
+    }
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
 }
 
 void UrSignalingCall::Impl::StopRenderer() {
+    renderer_pending_sps_.Reset();
+    renderer_pending_pps_.Reset();
+    renderer_pending_idr_.Reset();
+    renderer_started_at_ = 0;
     if (!renderer_started_) {
         return;
     }
@@ -3206,6 +3538,7 @@ void UrSignalingCall::UiHangUp(std::uint32_t generation) {
 }
 void UrSignalingCall::UiToggleMic() { impl_->PostUi(Impl::kUiToggleMic); }
 void UrSignalingCall::UiToggleCamera() { impl_->PostUi(Impl::kUiToggleCamera); }
+void UrSignalingCall::UiSimulateP2PFailure() { impl_->PostUi(Impl::kUiSimulateP2PFailure); }
 
 bool UrSignalingCall::Dial(const std::string& target, bool voice_only) {
     return impl_->PostDial(target, voice_only);

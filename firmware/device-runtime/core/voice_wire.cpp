@@ -21,7 +21,7 @@ bool valid_format(AudioFormat audio) {
 // valid_capability 不把设备的全双工意愿当成实际 AEC 能力。
 bool valid_capability(const VoiceCapability& capability) {
   if ((capability.human_video_receive || capability.human_udp_av ||
-       capability.human_voice_call) &&
+       capability.human_voice_call || capability.human_call_p2p) &&
       !capability.human_call)
     return false;
   if (capability.udp_reply_start_receipt &&
@@ -473,6 +473,24 @@ WireResult capability_command(std::string token, const VoiceCapability& capabili
           !cJSON_AddItemToArray(types, cJSON_CreateString("voice")) ||
           !cJSON_AddItemToArray(types, cJSON_CreateString("video")))
         return WireResult::Invalid;
+      if (capability.human_call_p2p) {
+        // P2P 能力与 human_call.cpp 的独立连接声明保持一致；缺省不输出以保留旧中继设备语义。
+        auto *routes = cJSON_AddArrayToObject(human, "routes");
+        auto *roles = cJSON_AddArrayToObject(human, "roles");
+        auto *ice_modes = cJSON_AddArrayToObject(human, "iceModes");
+        if (!routes || !roles || !ice_modes ||
+            !cJSON_AddBoolToObject(human, "ice", true) ||
+            !cJSON_AddBoolToObject(human, "relayFallback", true) ||
+            !cJSON_AddItemToArray(routes, cJSON_CreateString("auto")) ||
+            !cJSON_AddItemToArray(routes, cJSON_CreateString("p2p")) ||
+            !cJSON_AddItemToArray(routes, cJSON_CreateString("relay")) ||
+            !cJSON_AddItemToArray(roles, cJSON_CreateString("offerer")) ||
+            !cJSON_AddItemToArray(roles, cJSON_CreateString("answerer")) ||
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("hostOnly")) ||
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("stunOnly")) ||
+            !cJSON_AddItemToArray(ice_modes, cJSON_CreateString("turnOnly")))
+          return WireResult::Invalid;
+      }
     }
     if (capability.human_udp_av) {
         auto* profile = cJSON_AddObjectToObject(params.get(), "humanUdpAv");

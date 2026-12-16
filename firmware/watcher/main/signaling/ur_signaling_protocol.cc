@@ -218,8 +218,8 @@ bool SignalingProtocol::EnsureTaskRunning() {
      * 给足 32KB PSRAM 栈。 */
     // UDP软件AEC双核构建的事件泵实测固定在繁忙的Core0，显式放到算法侧Core1。
     // AI复用此线程，须随人际通话一起回归；任务优先级、栈及失败回收保持原合同。
-#if CONFIG_UR_HUMAN_CALL_UDP_AV && CONFIG_UR_SOFTWARE_AEC && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
-    // 信令任务必须先排空音视频UDP突发；编解码已在独立低一级任务运行，提升一档不会把DSP搬回网络线程。
+#if (CONFIG_UR_HUMAN_CALL_UDP_AV || CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER) && CONFIG_UR_SOFTWARE_AEC && CONFIG_FREERTOS_NUMBER_OF_CORES > 1
+    // 信令任务承载音视频媒体泵与编解码，固定到核心1避免与Watcher核心0的显示/相机任务争抢。
     if (xTaskCreatePinnedToCoreWithCaps(TaskEntry, "ur_signal", 32768, this, 6, &task_, 1,
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
 #else
@@ -274,6 +274,9 @@ ur::device::VoiceCapability SignalingProtocol::BuildCapability() const {
         capability.human_voice_call = true;
 #if CONFIG_UR_HUMAN_CALL_UDP_AV
         capability.human_udp_av = true;
+#else
+        /* 共享连接按 UrSignalingCall 的 config.p2p 声明 P2P 能力，平台据此放行 route=p2p。 */
+        capability.human_call_p2p = true;
 #endif
         /* UDP AV 同样具备 JPEG 解码与屏幕渲染路径；声明接收能力后，平台会在
          * 网页视频通话邀请中加入 video-in，设备再按本次授权接收网页画面。 */

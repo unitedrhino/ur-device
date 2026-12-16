@@ -216,7 +216,11 @@ void UrSignalingVideo::Run() {
                 PrependSpsPps(frame);
             }
             std::lock_guard<std::mutex> lock(frames_mutex_);
-            if (frames_.size() >= kQueueLimit) {
+            if (key) {
+                /* 新 IDR 自带参数集且可独立解码，队列中旧帧都已过期；
+                 * 清队避免关键帧在发送节流期间被满队丢旧逻辑挤掉。 */
+                frames_.clear();
+            } else if (frames_.size() >= kQueueLimit) {
                 frames_.pop_front();
             }
             frames_.push_back(std::move(frame));

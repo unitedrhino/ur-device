@@ -31,6 +31,31 @@ typedef enum AgentMode {
 
 } AgentMode;
 
+#define AGENT_TURN_CHANNEL 0x4000
+#define AGENT_TURN_USERNAME_MAX 128
+#define AGENT_TURN_CREDENTIAL_MAX 512
+#define AGENT_TURN_REALM_MAX 64
+#define AGENT_TURN_NONCE_MAX 96
+
+/* TurnState 保存单个TURN分配的中继候选、短期凭据及当前通道绑定；
+ * 凭据只在内存使用，日志不输出用户名、密码或nonce。 */
+typedef struct TurnState {
+  int enabled;
+  int allocated;
+  int relay_only;
+  int channel_ready;
+  Address server_addr;
+  Address relay_addr;
+  Address channel_peer;
+  char username[AGENT_TURN_USERNAME_MAX];
+  char credential[AGENT_TURN_CREDENTIAL_MAX];
+  char realm[AGENT_TURN_REALM_MAX];
+  char nonce[AGENT_TURN_NONCE_MAX];
+  uint32_t lifetime;
+  uint32_t allocated_at;
+  uint8_t* io_buf;
+} TurnState;
+
 typedef struct Agent Agent;
 
 struct Agent {
@@ -51,6 +76,8 @@ struct Agent {
   Address host_addr;
   int b_host_addr;
   uint32_t binding_request_sent_time;
+  /* 当前待响应STUN事务首次发送时间，用于有界超时；重试只刷新 sent_time。 */
+  uint32_t binding_request_started_time;
   uint8_t binding_request_transaction_id[12];
   int binding_request_pending;
 
@@ -70,9 +97,13 @@ struct Agent {
   int candidate_pairs_num;
   int use_candidate;
   uint32_t transaction_id[3];
+  TurnState turn;
 };
 
 void agent_gather_candidate(Agent* agent, const char* urls, const char* username, const char* credential);
+
+/* agent_set_relay_only 仅收集TURN中继候选，不生成host候选（供强制TURN路径验证）。 */
+void agent_set_relay_only(Agent* agent, int enabled);
 
 void agent_create_ice_credential(Agent* agent);
 
@@ -86,7 +117,7 @@ void agent_set_remote_description(Agent* agent, char* description);
 
 int agent_select_candidate_pair(Agent* agent);
 
-int agent_connectivity_check(Agent* agent);
+int agent_connectivity_check(Agent* agent, uint8_t* early_payload, int early_payload_cap);
 
 int agent_send_binding_request(Agent* agent);
 

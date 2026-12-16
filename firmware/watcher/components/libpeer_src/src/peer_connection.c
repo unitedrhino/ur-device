@@ -130,7 +130,6 @@ static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t 
 
   ESP_LOGI("peer_conn", "[connect-ms] stage=dtls_tx len=%d t=%llu", (int)len,
            (unsigned long long)(esp_timer_get_time() / 1000));
-  // LOGD("send %.4x %.4x, %ld", *(uint16_t*)buf, *(uint16_t*)(buf + 2), len);
   return agent_send(&pc->agent, buf, len);
 }
 
@@ -339,6 +338,45 @@ static char* peer_connection_dtls_role_setup_value(DtlsSrtpRole d) {
   return d == DTLS_SRTP_ROLE_SERVER ? "a=setup:passive" : "a=setup:active";
 }
 
+#ifdef ESP_PLATFORM
+/* peer_connection_ice_type_name 将内部分配的候选类型映射为 SDP 同名文本，
+ * 供真机验收日志明确区分 host 直连与 srflx/relay 选路，不输出 ICE 凭据。 */
+static const char* peer_connection_ice_type_name(IceCandidateType type) {
+  switch (type) {
+    case ICE_CANDIDATE_TYPE_HOST:
+      return "host";
+    case ICE_CANDIDATE_TYPE_SRFLX:
+      return "srflx";
+    case ICE_CANDIDATE_TYPE_PRFLX:
+      return "prflx";
+    case ICE_CANDIDATE_TYPE_RELAY:
+      return "relay";
+    default:
+      return "unknown";
+  }
+}
+
+/* peer_connection_trace_selected_pair 输出最终选中候选对的地址、端口与类型；
+ * 仅在 selected_pair 首次出现时调用，避免诊断日志写入影响媒体路径。 */
+static void peer_connection_trace_selected_pair(const PeerConnection* pc) {
+  const IceCandidatePair* pair = pc->agent.selected_pair;
+  if (pair == NULL || pair->local == NULL || pair->remote == NULL) {
+    return;
+  }
+  char local_addr[ADDRSTRLEN] = {0};
+  char remote_addr[ADDRSTRLEN] = {0};
+  addr_to_string(&pair->local->addr, local_addr, sizeof(local_addr));
+  addr_to_string(&pair->remote->addr, remote_addr, sizeof(remote_addr));
+  ESP_LOGI("peer_conn",
+           "[connect-ms] stage=ice_pair local=%s:%u local_type=%s remote=%s:%u remote_type=%s "
+           "t=%llu",
+           local_addr, pair->local->addr.port,
+           peer_connection_ice_type_name(pair->local->type), remote_addr,
+           pair->remote->addr.port, peer_connection_ice_type_name(pair->remote->type),
+           (unsigned long long)(esp_timer_get_time() / 1000));
+}
+#endif
+
 int peer_connection_loop(PeerConnection* pc) {
   uint32_t ssrc = 0;
   memset(pc->agent_buf, 0, sizeof(pc->agent_buf));
@@ -354,6 +392,9 @@ int peer_connection_loop(PeerConnection* pc) {
           pc->ice_selected_traced = 1;
           pc->dtls_gate_started_at = ports_get_epoch_time();
           PEER_CONN_TRACE("ice_selected");
+#ifdef ESP_PLATFORM
+          peer_connection_trace_selected_pair(pc);
+#endif
           PEER_CONN_TRACE("dtls_gate_wait");
         }
         /* DTLS 启动门控：ICE 选中只说明候选对可用，平台侧 DTLS 往往尚未
@@ -374,11 +415,13 @@ int peer_connection_loop(PeerConnection* pc) {
             release = 0;
           }
 
-          if (release < 0) {
+          if (pc->dtls_gate_packet_len > 0) {
+            release = 1;
+          } else if (release < 0) {
             int ret = agent_recv(&pc->agent, pc->temp_buf, sizeof(pc->temp_buf));
             if (ret > 0) {
-              /* agent_recv 在 STUN 报文上返回 0；返回 >0 说明平台 DTLS
-               * 数据已到，平台必然就绪，暂存后立即放行。 */
+              /* agent_recv 在 STUN 报文上返回 0；返回 >0 说明对端 DTLS
+               * 数据已到，对端必然就绪，暂存后立即放行。 */
               pc->dtls_gate_packet_len = ret;
               release = 1;
             }
@@ -398,7 +441,11 @@ int peer_connection_loop(PeerConnection* pc) {
                             pc->remote_fingerprint);
         PEER_CONN_TRACE("dtls_end");
       } else {
-        agent_connectivity_check(&pc->agent);
+        int early = agent_connectivity_check(&pc->agent, pc->temp_buf, sizeof(pc->temp_buf));
+        if (early > 0) {
+          /* 对端先完成ICE并发送DTLS时暂存首包，等待本端候选对成功后交给mbedTLS。 */
+          pc->dtls_gate_packet_len = early;
+        }
       }
 
       if (pc->dtls_srtp.state == DTLS_SRTP_STATE_CONNECTED) {
@@ -448,13 +495,23 @@ int peer_connection_loop(PeerConnection* pc) {
 
 #if CONFIG_STUN_KEEPALIVE_INTERVAL > 0
       {
-        uint32_t elapsed =
-            (uint32_t)(ports_get_epoch_time() - pc->agent.binding_request_sent_time);
+        const uint32_t now = ports_get_epoch_time();
+        const uint32_t elapsed =
+            (uint32_t)(now - pc->agent.binding_request_sent_time);
 
         if (pc->agent.binding_request_pending) {
-          if (elapsed >= CONFIG_STUN_KEEPALIVE_TIMEOUT) {
+          const uint32_t pending_elapsed =
+              (uint32_t)(now - pc->agent.binding_request_started_time);
+          if (pending_elapsed >= CONFIG_STUN_KEEPALIVE_TIMEOUT) {
             LOGW("STUN keepalive response timeout");
             STATE_CHANGED(pc, PEER_CONNECTION_CLOSED);
+          } else if (elapsed >= CONFIG_STUN_KEEPALIVE_INTERVAL) {
+            /* 单次STUN保活丢包时按周期重发新事务，超时只从首次待响应起算。 */
+            if (agent_send_binding_request(&pc->agent) < 0) {
+              LOGW("Failed to resend STUN keepalive");
+            } else {
+              LOGD("Resent STUN keepalive");
+            }
           }
         } else if (elapsed >= CONFIG_STUN_KEEPALIVE_INTERVAL) {
           if (agent_send_binding_request(&pc->agent) < 0) {
@@ -578,7 +635,8 @@ void peer_connection_set_local_description(PeerConnection* pc, const char* sdp, 
   pc->dtls_srtp.udp_send = peer_connection_dtls_srtp_send;
 
   agent_create_ice_credential(&pc->agent);
-  agent_gather_candidate(&pc->agent, NULL, NULL, NULL);  // host address
+  agent_set_relay_only(&pc->agent, pc->config.ice_relay_only);
+  agent_gather_candidate(&pc->agent, NULL, NULL, NULL);  // host地址；relay-only模式跳过
   for (int i = 0; i < sizeof(pc->config.ice_servers) / sizeof(pc->config.ice_servers[0]); ++i) {
     if (pc->config.ice_servers[i].urls) {
       LOGI("ice server: %s", pc->config.ice_servers[i].urls);

@@ -75,6 +75,8 @@ typedef struct PeerConfiguration {
   /* separate_audio_tracks 生成三轨 offer（video sendonly + audio sendonly +
    * audio recvonly），适配平台 vision 严格校验（各 m-line 恰一方向、全 SAVPF）。 */
   int separate_audio_tracks;
+  /* ice_relay_only 仅使用TURN中继候选，不下发host候选，供强制TURN路径验证。 */
+  int ice_relay_only;
 
   void (*onaudiotrack)(uint8_t* data, size_t size, void* userdata);
   void (*onvideotrack)(uint8_t* data, size_t size, void* userdata);
