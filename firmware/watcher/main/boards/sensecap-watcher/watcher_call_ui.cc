@@ -357,9 +357,8 @@ void WatcherCallUi::HandleRemoteFrame(const std::uint8_t* rgb565, int width, int
             frame = std::move(spare_frame_);
         }
     }
-    static uint32_t received = 0;
-    if ((++received % 10) == 1) {
-        ESP_LOGI(TAG, "remote frame #%u %dx%d state=%d", received, width, height,
+    if ((++received_frames_ % 10) == 1) {
+        ESP_LOGI(TAG, "remote frame #%u %dx%d state=%d", received_frames_, width, height,
                  static_cast<int>(state));
     }
     const size_t image_size = static_cast<size_t>(width) * height * 2;
@@ -680,9 +679,8 @@ void WatcherCallUi::DrainFrame() {
     if (!direct_video)
         lv_obj_remove_flag(remote_image_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-    static uint32_t shown = 0;
-    if ((++shown % 10) == 1) {
-        ESP_LOGI(TAG, "frame shown #%u %dx%d", shown, dsc->header.w, dsc->header.h);
+    if ((++shown_frames_ % 10) == 1) {
+        ESP_LOGI(TAG, "frame shown #%u %dx%d", shown_frames_, dsc->header.w, dsc->header.h);
     }
     ++displayed_frames_;
     const auto now_us = esp_timer_get_time();
@@ -796,6 +794,8 @@ void WatcherCallUi::ShowLocked() {
     RefreshTheme();
     shown_ = true;
     displayed_frames_ = 0;
+    received_frames_ = 0;
+    shown_frames_ = 0;
     display_rate_started_us_ = 0;
     // 通知板级显示冻结菜单渲染，再加载通话屏幕；两者都在显示锁内完成。
     if (set_active_)
