@@ -3128,7 +3128,6 @@ void UrSignalingCall::Impl::StartMedia() {
     renderer_pending_pps_.Reset();
     renderer_pending_idr_.Reset();
     renderer_start_at_ = !voice_call_ && !(media_ && media_->IsUDP()) && remote_video_selected_
- && !(media_ && media_->IsUDP()) && remote_video_selected_
                              ? media_started_at_ + 2000
                              : 0;
     video_uplink_pending_at_ = 0;
