@@ -480,6 +480,7 @@ WireResult capability_command(std::string token, const VoiceCapability& capabili
         auto *ice_modes = cJSON_AddArrayToObject(human, "iceModes");
         if (!routes || !roles || !ice_modes ||
             !cJSON_AddBoolToObject(human, "ice", true) ||
+            !cJSON_AddBoolToObject(human, "relayFallback", true) ||
             !cJSON_AddItemToArray(routes, cJSON_CreateString("auto")) ||
             !cJSON_AddItemToArray(routes, cJSON_CreateString("p2p")) ||
             !cJSON_AddItemToArray(routes, cJSON_CreateString("relay")) ||

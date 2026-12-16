@@ -61,6 +61,8 @@ TEST(VoiceWire, HumanRemoteVideoRequiresExplicitHardwareCapability) {
   EXPECT_NE(command.payload.find(R"("ice":true)"), std::string::npos);
   EXPECT_NE(command.payload.find(R"("iceModes":["hostOnly","stunOnly"])"),
             std::string::npos);
+  EXPECT_NE(command.payload.find(R"("relayFallback":true)"),
+            std::string::npos);
   capability.human_call = false;
   EXPECT_EQ(capability_command("invalid", capability, command, &profile),
             WireResult::Invalid);
