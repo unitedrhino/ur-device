@@ -335,6 +335,22 @@ public:
     bool offer_ready(std::string_view sdp, std::uint64_t now);
     // media_connected 必须基于驱动双向ICE/DTLS事实，接通还需平台事件。
     bool media_connected(std::uint64_t now);
+    // p2p_media_failed 在已声明回退的P2P腿失败时上报平台，不直接结束整通电话。
+    bool p2p_media_failed(std::uint64_t now, std::string_view reason = "transportFailed");
+    // p2p_failure_reportable 只在当前P2P腿允许回退且尚未上报时返回true。
+    bool p2p_failure_reportable() const;
+    // p2p_switching 表示当前正在停止旧P2P并等待平台中继重协商。
+    bool p2p_switching() const { return !switch_id_.empty(); }
+    // p2p_failing 表示本P2P轮已上报失败或正在切换，宿主不得按普通断连直接挂断。
+    bool p2p_failing() const { return failure_reported_ || !switch_id_.empty(); }
+    // p2p_fallback_enabled 表示本次P2P路由允许平台中继回退。
+    bool p2p_fallback_enabled() const { return p2p_selected_ && p2p_fallback_; }
+    // p2p_active 表示当前仍使用端到端P2P媒体路径。
+    bool p2p_active() const { return p2p_selected_; }
+    // media_revision 返回当前已授权的媒体代次，切换中继后递增。
+    std::uint64_t media_revision() const { return media_revision_; }
+    // negotiation_round 每次新媒体协商递增，供宿主复位本地offer/连通旗标。
+    std::uint64_t negotiation_round() const { return negotiation_round_; }
     // control_track
     // 仅报告驱动已执行的配置对应轨暂停／恢复；voice不接受旧mic／camera轨，也不远程开启采集。
     bool control_track(std::string_view track_id, bool paused, std::uint64_t now);
@@ -420,6 +436,9 @@ private:
  // record_endpoint_event 只在预检成功后提交主动事件；不允许外部绕过事务账本。
  bool record_endpoint_event(std::string_view topic, std::string_view body, std::uint64_t now,
                             std::uint64_t wall);
+ // receive_route_switch_notice 严格处理平台P2P切中继的stop/negotiate事件。
+ bool receive_route_switch_notice(const Envelope& message, std::uint64_t now,
+                                  std::uint64_t wall_ms);
  // endpoint_source_busy 避免接续与同腿轨、保持及普通转接并行。
  bool endpoint_source_busy() const;
  // read_endpoint_source_gate 按当前双时钟读取可信宿主，桌面异常或缺口不产生许可。
@@ -618,6 +637,20 @@ private:
         false; // 本次原邀请/创建应答是否明确选中独立video-in，不从human用途推断。
     bool p2p_selected_ =
         false; // 仅本次受信P2P路由选择为true；relay保留旧流程。
+    bool p2p_fallback_ = false; // 本次P2P邀请/选择声明并由平台真实预留中继回退。
+    std::uint64_t media_revision_ = 1; // 当前媒体代次；P2P失败切中继后递增为2。
+    std::uint64_t negotiation_round_ = 0; // 当前媒体协商轮次，供宿主复位本地旗标。
+    bool failure_reported_ = false; // 本P2P轮已向平台上报失败，防止重复请求。
+    std::uint64_t failure_at_ = 0;  // 失败上报发送时刻，用于等待平台切换窗口。
+    bool failure_acked_ = false;    // 平台已受理失败上报并进入切换。
+    std::string failure_token_;     // 在途P2P失败上报token。
+    std::string switch_id_;         // 当前受信路由切换标识。
+    std::string switch_stage_;      // stop表等待双端停流确认，negotiate表重建中继。
+    std::uint64_t switch_previous_revision_ = 0;
+    std::uint64_t switch_target_revision_ = 0;
+    std::uint64_t switch_deadline_ = 0;
+    std::string switch_stop_token_; // 原Peer停止事实请求token。
+    bool switch_stop_sent_ = false;
     CallP2PRole p2p_role_ =
         CallP2PRole::Answerer; // 本端平台明确角色，禁止从SDP猜测。
     std::string p2p_stun_url_; // 空表示平台选择host-only；只保存平台实际返回的单个STUN

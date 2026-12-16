@@ -148,48 +148,72 @@ bool receive_video_selected(const Envelope& message) {
     auto data = object_field(message);
     return cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(data.get(), "tracks")) == 4;
 }
-// P2PSelection 保存平台本次路由、明确角色和hostOnly/stunOnly配置，不缓存TURN凭据。
+// P2PSelection 保存平台本次路由、明确角色、回退声明和hostOnly/stunOnly配置，不缓存TURN凭据。
 struct P2PSelection {
     bool selected = false;
+    bool explicit_relay = false;
+    bool fallback_required = false;
     CallP2PRole role = CallP2PRole::Answerer;
+    std::string route;
     std::string ice_mode;
     std::string stun_url;
     std::string relay_status;
     std::uint64_t media_revision = 0;
 };
-// parse_p2p_selection 严格解析单个真实STUN或空hostOnly配置，拒绝TURN及未知ICE字段。
-bool parse_p2p_selection(const cJSON* object, bool capability, P2PSelection& selection) {
+// parse_p2p_selection 严格解析P2P、显式中继或旧无扩展relay路由，拒绝TURN及未知ICE字段。
+bool parse_p2p_selection(const cJSON* object, bool allow_extension, P2PSelection& selection) {
+    selection = {};
     const auto* route = cJSON_GetObjectItemCaseSensitive(object, "route");
-    if (route == nullptr || field(object, "route", "relay")) {
-        selection = {};
+    if (route == nullptr) {
         return cJSON_GetObjectItemCaseSensitive(object, "iceMode") == nullptr &&
                cJSON_GetObjectItemCaseSensitive(object, "iceServers") == nullptr &&
                cJSON_GetObjectItemCaseSensitive(object, "role") == nullptr &&
                cJSON_GetObjectItemCaseSensitive(object, "mediaRevision") == nullptr &&
-               cJSON_GetObjectItemCaseSensitive(object, "relayStatus") == nullptr;
+               cJSON_GetObjectItemCaseSensitive(object, "relayStatus") == nullptr &&
+               cJSON_GetObjectItemCaseSensitive(object, "fallbackRequired") == nullptr;
     }
-    if (!capability || !field(object, "route", "p2p"))
+    if (!allow_extension || !cJSON_IsString(route))
         return false;
-    std::string role;
-    if (!string_field(object, "role", role, 16) ||
-        (role != "offerer" && role != "answerer"))
+    const std::string_view route_value(route->valuestring);
+    if (route_value != "p2p" && route_value != "relay")
         return false;
-    std::string ice_mode, relay_status;
+    std::string role, relay_status;
     std::uint64_t media_revision = 0;
-    const auto* servers = cJSON_GetObjectItemCaseSensitive(object, "iceServers");
-    if (!string_field(object, "iceMode", ice_mode, 16) ||
+    if (!string_field(object, "role", role, 16) ||
+        (role != "offerer" && role != "answerer") ||
         !string_field(object, "relayStatus", relay_status, 16) ||
         (relay_status != "unavailable" && relay_status != "available" &&
          relay_status != "reserved") ||
         !call_revision_field(object, "mediaRevision", media_revision, false) ||
-        media_revision != 1 || !cJSON_IsArray(servers) || cJSON_GetArraySize(servers) > 1)
+        media_revision != 1)
         return false;
     P2PSelection parsed;
-    parsed.selected = true;
     parsed.role = role == "offerer" ? CallP2PRole::Offerer : CallP2PRole::Answerer;
-    parsed.ice_mode = std::move(ice_mode);
+    parsed.route.assign(route_value);
     parsed.relay_status = std::move(relay_status);
     parsed.media_revision = media_revision;
+    if (route_value == "relay") {
+        if (cJSON_GetObjectItemCaseSensitive(object, "iceMode") != nullptr ||
+            cJSON_GetObjectItemCaseSensitive(object, "iceServers") != nullptr ||
+            cJSON_GetObjectItemCaseSensitive(object, "fallbackRequired") != nullptr ||
+            parsed.relay_status != "reserved")
+            return false;
+        parsed.explicit_relay = true;
+        selection = std::move(parsed);
+        return true;
+    }
+    std::string ice_mode;
+    const auto* servers = cJSON_GetObjectItemCaseSensitive(object, "iceServers");
+    const auto* fallback = cJSON_GetObjectItemCaseSensitive(object, "fallbackRequired");
+    if (!string_field(object, "iceMode", ice_mode, 16) || !cJSON_IsArray(servers) ||
+        cJSON_GetArraySize(servers) > 1 ||
+        (fallback != nullptr && !cJSON_IsBool(fallback)))
+        return false;
+    parsed.selected = true;
+    parsed.fallback_required = cJSON_IsTrue(fallback);
+    if (parsed.fallback_required && parsed.relay_status != "reserved")
+        return false;
+    parsed.ice_mode = std::move(ice_mode);
     if (parsed.ice_mode == "hostOnly") {
         if (cJSON_GetArraySize(servers) != 0)
             return false;
@@ -222,21 +246,45 @@ bool invite_payload(const Envelope& message, std::uint64_t wall_ms, std::uint64_
     std::string group;
     if (!parse_p2p_selection(root.get(), config.p2p, p2p))
         return false;
-    const bool keys = p2p.selected
-        ? (handoff
-               ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
-                                         "expiresAt", "tracks", "callGroupId", "handoff",
-                                         "route", "iceMode", "iceServers", "role",
-                                         "mediaRevision", "relayStatus"})
-               : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
-                                         "expiresAt", "tracks", "callGroupId", "route",
-                                         "iceMode", "iceServers", "role", "mediaRevision",
-                                         "relayStatus"}))
-        : (handoff
-               ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
-                                         "expiresAt", "tracks", "callGroupId", "handoff"})
-               : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
-                                         "expiresAt", "tracks", "callGroupId"}));
+    const bool fallback_key = cJSON_GetObjectItemCaseSensitive(root.get(), "fallbackRequired") != nullptr;
+    bool keys = false;
+    if (p2p.selected) {
+        if (handoff) {
+            keys = fallback_key
+                       ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                                 "expiresAt", "tracks", "callGroupId", "handoff",
+                                                 "route", "iceMode", "iceServers", "role",
+                                                 "mediaRevision", "relayStatus", "fallbackRequired"})
+                       : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                                 "expiresAt", "tracks", "callGroupId", "handoff",
+                                                 "route", "iceMode", "iceServers", "role",
+                                                 "mediaRevision", "relayStatus"});
+        } else {
+            keys = fallback_key
+                       ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                                 "expiresAt", "tracks", "callGroupId", "route",
+                                                 "iceMode", "iceServers", "role", "mediaRevision",
+                                                 "relayStatus", "fallbackRequired"})
+                       : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                                 "expiresAt", "tracks", "callGroupId", "route",
+                                                 "iceMode", "iceServers", "role", "mediaRevision",
+                                                 "relayStatus"});
+        }
+    } else if (p2p.explicit_relay) {
+        keys = handoff
+                   ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                             "expiresAt", "tracks", "callGroupId", "handoff",
+                                             "route", "role", "mediaRevision", "relayStatus"})
+                   : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                             "expiresAt", "tracks", "callGroupId", "route",
+                                             "role", "mediaRevision", "relayStatus"});
+    } else {
+        keys = handoff
+                   ? exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                             "expiresAt", "tracks", "callGroupId", "handoff"})
+                   : exact_keys(root.get(), {"purpose", "callType", "admission", "transport",
+                                             "expiresAt", "tracks", "callGroupId"});
+    }
     if (!keys || !field(root.get(), "purpose", "humanCall") ||
         !field(root.get(), "callType",
                config.mode == HumanCallMode::Voice ? "voice" : "video") ||
@@ -263,15 +311,23 @@ bool created_payload(const Envelope& message, const HumanCallConfig& config,
     const auto* selected = cJSON_GetObjectItemCaseSensitive(root.get(), "selected");
     if (!parse_p2p_selection(selected, config.p2p, p2p))
         return false;
-    const bool selected_keys = p2p.selected
-                                   ? exact_keys(selected, {"transport", "route", "iceMode", "iceServers",
-                                                           "role", "mediaRevision", "relayStatus"})
-                                   : exact_keys(selected, {"transport"});
+    const bool fallback_key = cJSON_GetObjectItemCaseSensitive(selected, "fallbackRequired") != nullptr;
+    const bool selected_keys =
+        p2p.selected
+            ? (fallback_key
+                   ? exact_keys(selected, {"transport", "route", "iceMode", "iceServers", "role",
+                                           "mediaRevision", "relayStatus", "fallbackRequired"})
+                   : exact_keys(selected, {"transport", "route", "iceMode", "iceServers", "role",
+                                           "mediaRevision", "relayStatus"}))
+        : p2p.explicit_relay
+            ? exact_keys(selected, {"transport", "route", "role", "mediaRevision", "relayStatus"})
+            : exact_keys(selected, {"transport"});
     return exact_keys(root.get(), {"state", "callGroupId", "selected", "tracks"}) &&
            field(root.get(), "state", "inviting") &&
            string_field(root.get(), "callGroupId", group, 128) && selected_keys &&
            field(selected, "transport", config.udp_av ? "udpAv" : "webrtc") &&
-           (!p2p.selected || (config.p2p && p2p.role == CallP2PRole::Answerer && !config.udp_av)) &&
+           (!(p2p.selected || p2p.explicit_relay) ||
+            (config.p2p && p2p.role == CallP2PRole::Answerer && !config.udp_av)) &&
            tracks_payload(cJSON_GetObjectItemCaseSensitive(root.get(), "tracks"), config, config.udp_av);
 }
 // create_payload 用结构化JSON生成设备目标，禁止将界面字符串拼接成平台命令。
@@ -290,8 +346,8 @@ std::string create_payload(std::string_view target, const HumanCallConfig& confi
         !cJSON_AddStringToObject(root.get(), "callType",
                                  config.mode == HumanCallMode::Voice ? "voice" : "video") ||
          (config.p2p &&
-          (!cJSON_AddStringToObject(root.get(), "route", "p2p") ||
-           !cJSON_AddBoolToObject(root.get(), "fallbackRequired", false))))
+          (!cJSON_AddStringToObject(root.get(), "route", "auto") ||
+           !cJSON_AddBoolToObject(root.get(), "fallbackRequired", true))))
         return {};
     auto* party = cJSON_AddObjectToObject(root.get(), "targetParty");
     const std::string owned(target);
@@ -342,12 +398,14 @@ std::string create_payload(std::string_view target, const HumanCallConfig& confi
     return result;
 }
 // sdp_payload 从完整WebRTC应答读取SDP，拒绝伪装成空媒体或更高代次。
-bool sdp_payload(const Envelope& message, std::string& sdp) {
+bool sdp_payload(const Envelope& message, std::string& sdp, std::uint64_t expected_revision = 1) {
     auto root = object_field(message);
     const auto* revision = cJSON_GetObjectItemCaseSensitive(root.get(), "mediaRevision");
+    std::uint64_t parsed_revision = 0;
     const auto* webrtc = cJSON_GetObjectItemCaseSensitive(root.get(), "webrtc");
     if (!exact_keys(root.get(), {"mediaRevision", "webrtc"}) || !cJSON_IsNumber(revision) ||
-        revision->valuedouble != 1 || !exact_keys(webrtc, {"iceMode", "sdp"}) ||
+        !call_revision_field(root.get(), "mediaRevision", parsed_revision, false) ||
+        parsed_revision != expected_revision || !exact_keys(webrtc, {"iceMode", "sdp"}) ||
         !field(webrtc, "iceMode", "complete"))
         return false;
     const auto* value = cJSON_GetObjectItemCaseSensitive(webrtc, "sdp");
@@ -382,13 +440,15 @@ bool udp_av_answer(const Envelope& message, CallMediaPort& media) {
  params.port=static_cast<std::uint16_t>(port->valuedouble);
  return hex("key",params.key)&&hex("upNonce",params.up)&&hex("downNonce",params.down)&&params.up!=params.down&&media.apply_udp_av_answer(params);
 }
-// offer_payload 将浏览器完成候选收集的文本编码为结构化JSON，不拼接原始SDP。
-std::string offer_payload(std::string_view sdp) {
-    if (sdp.size() < 8 || sdp.size() > 49152 || sdp.substr(0, 5) != "v=0\r\n" ||
+// offer_payload 将浏览器完成候选收集的文本编码为结构化JSON，并用当前媒体代次标记。
+std::string offer_payload(std::string_view sdp, std::uint64_t revision = 1) {
+    if (revision == 0 || revision > 9007199254740991ULL || sdp.size() < 8 ||
+        sdp.size() > 49152 || sdp.substr(0, 5) != "v=0\r\n" ||
         sdp.find('\0') != std::string_view::npos)
         return {};
     Json root(cJSON_CreateObject(), cJSON_Delete);
-    if (!root || !cJSON_AddNumberToObject(root.get(), "mediaRevision", 1))
+    if (!root || !cJSON_AddNumberToObject(root.get(), "mediaRevision",
+                                          static_cast<double>(revision)))
         return {};
     auto* media = cJSON_AddObjectToObject(root.get(), "webrtc");
     const std::string owned(sdp);
@@ -403,8 +463,8 @@ std::string offer_payload(std::string_view sdp) {
     return result;
 }
 // p2p_description_payload 标记P2P媒体路由；协商角色已由平台选定，不在SDP正文重复发送。
-std::string p2p_description_payload(std::string_view sdp) {
-    const auto plain = offer_payload(sdp);
+std::string p2p_description_payload(std::string_view sdp, std::uint64_t revision = 1) {
+    const auto plain = offer_payload(sdp, revision);
     if (plain.empty())
         return {};
     Json root(ur::device::parse_json(plain.c_str()), cJSON_Delete);
@@ -497,6 +557,7 @@ std::string capability_payload(const HumanCallConfig& config) {
         if (!human_call || !call_types || !routes || !roles || !ice_modes ||
             !cJSON_AddStringToObject(human_call, "transport", "webrtc") ||
             !cJSON_AddBoolToObject(human_call, "ice", true) ||
+            !cJSON_AddBoolToObject(human_call, "relayFallback", true) ||
             (config.voice_and_video
                  ? (!cJSON_AddItemToArray(call_types, cJSON_CreateString("voice")) ||
                     !cJSON_AddItemToArray(call_types, cJSON_CreateString("video")))
@@ -805,6 +866,20 @@ void HumanCallClient::clear_session_state() {
     create_response_payload_.clear();
     offer_token_.clear();
     p2p_selected_ = false;
+    p2p_fallback_ = false;
+    media_revision_ = 1;
+    negotiation_round_ = 0;
+    failure_reported_ = false;
+    failure_at_ = 0;
+    failure_acked_ = false;
+    failure_token_.clear();
+    switch_id_.clear();
+    switch_stage_.clear();
+    switch_previous_revision_ = 0;
+    switch_target_revision_ = 0;
+    switch_deadline_ = 0;
+    switch_stop_token_.clear();
+    switch_stop_sent_ = false;
     p2p_role_ = CallP2PRole::Answerer;
     p2p_stun_url_.clear();
     p2p_remote_offer_token_.clear();
@@ -1251,6 +1326,15 @@ void HumanCallClient::poll(std::uint64_t now, std::uint64_t wall_ms) {
         fail(HumanCallFailure::TrackDeadline);
         return;
     }
+    // 失败上报后等待平台切换通知有界15秒；窗口内不按普通媒体阶段超时直接结束。
+    if (failure_reported_ && switch_id_.empty() && now - failure_at_ >= 15000) {
+        fail(HumanCallFailure::PhaseDeadline);
+        return;
+    }
+    if (!switch_id_.empty() && switch_stage_ == "stop" && now >= switch_deadline_) {
+        fail(HumanCallFailure::PhaseDeadline);
+        return;
+    }
     const bool timed_out =
         (state_ == HumanCallState::Connecting || state_ == HumanCallState::Subscribing ||
          state_ == HumanCallState::Reporting || state_ == HumanCallState::Inviting ||
@@ -1258,6 +1342,11 @@ void HumanCallClient::poll(std::uint64_t now, std::uint64_t wall_ms) {
          state_ == HumanCallState::ConnectingMedia ||
          state_ == HumanCallState::WaitingEstablished || state_ == HumanCallState::Ending);
     if (timed_out && now - phase_at_ >= 30000) {
+        if (p2p_selected_ && p2p_fallback_ &&
+            (failure_reported_ || !switch_id_.empty() || p2p_media_failed(now, "negotiationTimeout"))) {
+            // P2P协商超时同样走失败上报与平台切换，不直接结束可回退通话。
+            return;
+        }
         fail(HumanCallFailure::PhaseDeadline);
         return;
     }
@@ -1365,6 +1454,120 @@ bool HumanCallClient::receive_context(std::string_view body, std::uint64_t wall_
 // receive
 // 保留网络端口公共签名；Topic先匹配，正文独立解码，now／wall_ms分别限定本地与平台期限。
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+bool HumanCallClient::receive_route_switch_notice(const Envelope& message, std::uint64_t now,
+                                                  std::uint64_t wall_ms) {
+    if (message.request || message.code || message.message_sequence || !message.event_sequence ||
+        *message.event_sequence == 0 || message.session != session_)
+        return false;
+    if (*message.event_sequence <= event_seq_)
+        return true;
+    if (*message.event_sequence != event_seq_ + 1)
+        return false;
+    auto root = object_field(message);
+    if (!exact_keys(root.get(), {"switchId", "stage", "previousRoute", "route",
+                                 "previousMediaRevision", "mediaRevision", "expiresAt"}))
+        return false;
+    std::string switch_id, stage, previous_route, route;
+    std::uint64_t previous = 0, target = 0, expires = 0;
+    if (!string_field(root.get(), "switchId", switch_id, 128) ||
+        !string_field(root.get(), "stage", stage, 16) ||
+        !field(root.get(), "previousRoute", "p2p") ||
+        !field(root.get(), "route", "relay") ||
+        !call_revision_field(root.get(), "previousMediaRevision", previous, false) ||
+        !call_revision_field(root.get(), "mediaRevision", target, false) ||
+        !call_revision_field(root.get(), "expiresAt", expires, false) ||
+        target != previous + 1 || expires <= wall_ms)
+        return false;
+    if (stage == "stop") {
+        if (!p2p_selected_ || !p2p_fallback_ || !switch_id_.empty() ||
+            previous != media_revision_)
+            return false;
+        Json payload(cJSON_CreateObject(), cJSON_Delete);
+        if (!payload ||
+            !cJSON_AddStringToObject(payload.get(), "switchId", switch_id.c_str()) ||
+            !cJSON_AddStringToObject(payload.get(), "state", "stopped") ||
+            !cJSON_AddStringToObject(payload.get(), "route", "p2p") ||
+            !cJSON_AddNumberToObject(payload.get(), "mediaRevision",
+                                     static_cast<double>(previous)))
+            return false;
+        char* raw = cJSON_PrintUnformatted(payload.get());
+        if (!raw)
+            return false;
+        std::string stop_payload(raw);
+        cJSON_free(raw);
+        event_seq_ = *message.event_sequence;
+        switch_id_ = std::move(switch_id);
+        switch_stage_ = "stop";
+        switch_previous_revision_ = previous;
+        switch_target_revision_ = target;
+        switch_deadline_ = expires;
+        switch_stop_sent_ = false;
+        switch_stop_token_.clear();
+        requests_.cancel_session(session_, now);
+        call_requests_.cancel_session(session_, now);
+        offer_token_.clear();
+        state_token_.clear();
+        track_token_.clear();
+        track_id_.clear();
+        track_state_.clear();
+        p2p_answer_token_.clear();
+        p2p_remote_offer_token_.clear();
+        state_acked_ = established_ = false;
+        media_.close();
+        switch_stop_token_ = next_token();
+        if (!send_at("mediaState", switch_stop_token_, stop_payload, true, now)) {
+            switch_stop_token_.clear();
+            return false;
+        }
+        switch_stop_sent_ = true;
+        return true;
+    }
+    if (stage == "negotiate") {
+        if (switch_id_.empty() || switch_id_ != switch_id || switch_stage_ != "stop" ||
+            previous != media_revision_ || previous != switch_previous_revision_ ||
+            target != switch_target_revision_ || expires != switch_deadline_)
+            return false;
+        event_seq_ = *message.event_sequence;
+        media_revision_ = target;
+        p2p_selected_ = false;
+        p2p_fallback_ = false;
+        p2p_role_ = CallP2PRole::Answerer;
+        p2p_stun_url_.clear();
+        p2p_remote_offer_token_.clear();
+        p2p_answer_token_.clear();
+        p2p_remote_answer_seen_ = false;
+        p2p_local_answer_ = {};
+        failure_reported_ = false;
+        failure_acked_ = false;
+        failure_token_.clear();
+        failure_at_ = 0;
+        requests_.cancel_session(session_, now);
+        call_requests_.cancel_session(session_, now);
+        offer_token_.clear();
+        state_token_.clear();
+        track_token_.clear();
+        track_id_.clear();
+        track_state_.clear();
+        selected_udp_av_ = false;
+        state_acked_ = established_ = false;
+        if (!prepare_media() || !begin_media(session_))
+            return false;
+        switch_stage_ = "negotiated";
+        switch_id_.clear();
+        switch_stage_.clear();
+        switch_previous_revision_ = 0;
+        switch_target_revision_ = 0;
+        switch_deadline_ = 0;
+        switch_stop_token_.clear();
+        switch_stop_sent_ = false;
+        state_ = HumanCallState::Negotiating;
+        phase_at_ = now;
+        ++negotiation_round_;
+        return true;
+    }
+    return false;
+}
+
 bool HumanCallClient::receive(std::string_view topic, std::string_view body, std::uint64_t now,
                               std::uint64_t wall_ms) {
     // NOLINTEND(bugprone-easily-swappable-parameters)
@@ -1499,6 +1702,20 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
       selected_udp_av_ =
           config_
               .udp_av; // 原创建请求与选择已严格一致，HAL必须在begin前切到同一格式。
+      p2p_selected_ = false;
+      p2p_fallback_ = false;
+      media_revision_ = 1;
+      failure_reported_ = false;
+      failure_acked_ = false;
+      failure_token_.clear();
+      failure_at_ = 0;
+      switch_id_.clear();
+      switch_stage_.clear();
+      switch_previous_revision_ = 0;
+      switch_target_revision_ = 0;
+      switch_deadline_ = 0;
+      switch_stop_token_.clear();
+      switch_stop_sent_ = false;
       if (p2p.selected) {
         // sessionCreated只选择answerer配置；callee
         // acceptance转发offer到达前不创建Peer。
@@ -1510,6 +1727,7 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             !media_.configure_p2p_ice(p2p.stun_url))
           return false;
         p2p_selected_ = true;
+        p2p_fallback_ = p2p.fallback_required;
         p2p_role_ = p2p.role;
         p2p_stun_url_ = std::move(p2p.stun_url);
       } else if (!begin_media(message.session)) {
@@ -1518,6 +1736,7 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
       session_ = message.session;
       create_response_payload_ = message.payload;
       event_seq_ = 0;
+      ++negotiation_round_;
       state_ = HumanCallState::Negotiating;
       phase_at_ = now;
       return true;
@@ -1526,6 +1745,8 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
     if (message.method != "sessionInvite" && !message.session.empty() &&
         message.session != session_)
         return true;
+    if (message.method == "mediaUpdated")
+        return receive_route_switch_notice(message, now, wall_ms);
     if (message.method == "callState")
         return receive_call_state(message, now);
     if (message.method == "participantChanged") {
@@ -1553,11 +1774,12 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             !message.code || *message.code != 200)
             return false;
         auto data = object_field(message);
-        const auto* revision = cJSON_GetObjectItemCaseSensitive(data.get(), "mediaRevision");
+        std::uint64_t revision = 0;
         if (!exact_keys(data.get(), {"trackId", "state", "mediaRevision"}) ||
             !field(data.get(), "trackId", track_id_) ||
             !field(data.get(), "state", track_state_) ||
-            !cJSON_IsNumber(revision) || revision->valuedouble != 1)
+            !call_revision_field(data.get(), "mediaRevision", revision, false) ||
+            revision != media_revision_)
           return false;
         if (!requests_.acknowledge(
                 {message.token, message.session, "trackControl", 200, up_},
@@ -1570,6 +1792,27 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
     }
     if (message.method == "requestAck" || message.method == "mediaAnswer" ||
         (message.method == "sessionEnded" && message.code)) {
+      // 切换时取消的旧请求可能晚于新通知到达；已取消请求的应答只消费不改变当前腿。
+      if (message.code && !message.token.empty()) {
+        bool known = false, canceled = false;
+        for (std::string_view candidate : {"mediaOffer", "mediaAnswer", "mediaState",
+                                           "sessionAccept", "sessionReject", "sessionEnd",
+                                           "trackControl"}) {
+          const auto state = requests_.state({up_, candidate, message.token});
+          if (state != RequestState::Missing) {
+            known = true;
+            if (state == RequestState::Cancelled)
+              canceled = true;
+          }
+        }
+        if (known && canceled) {
+          if (message.token == failure_token_)
+            failure_token_.clear();
+          if (message.token == switch_stop_token_)
+            switch_stop_token_.clear();
+          return true;
+        }
+      }
       std::string expected, method;
       if (message.method == "mediaAnswer")
         expected = offer_token_, method = "mediaOffer";
@@ -1585,12 +1828,35 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
         expected = p2p_answer_token_, method = "mediaAnswer";
       else if (message.token == state_token_)
         expected = state_token_, method = "mediaState";
+      else if (!failure_token_.empty() && message.token == failure_token_)
+        expected = failure_token_, method = "mediaState";
+      else if (!switch_stop_token_.empty() && message.token == switch_stop_token_)
+        expected = switch_stop_token_, method = "mediaState";
       else if (message.token == capability_token_)
         expected = capability_token_, method = "capabilityReport";
       if (expected.empty() || method.empty() || message.token != expected ||
           message.session != (method == "capabilityReport" ? "" : session_) ||
-          !message.code || *message.code != 200)
+          !message.code)
         return false;
+      if (*message.code != 200) {
+        // P2P描述/状态被平台明确拒绝属于协商失败；已声明回退时转平台中继而非直接结束整通。
+        if (*message.code >= 400 && *message.code <= 599 && p2p_selected_ &&
+            p2p_fallback_ && !failure_reported_ && !p2p_switching() &&
+            (method == "mediaOffer" || method == "mediaAnswer" ||
+             method == "mediaState")) {
+          (void)requests_.acknowledge(
+              {message.token, message.session, method, *message.code, up_}, now);
+          if (message.token == offer_token_)
+            offer_token_.clear();
+          if (message.token == p2p_answer_token_)
+            p2p_answer_token_.clear();
+          if (message.token == state_token_)
+            state_token_.clear();
+          if (p2p_media_failed(now, "transportFailed"))
+            return true;
+        }
+        return false;
+      }
       const auto key = RequestKey{up_, method, message.token};
       const bool offer_forward_ack =
           p2p_selected_ && method == "mediaOffer" &&
@@ -1640,7 +1906,7 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             !exact_keys(result, {"mediaRevision", "state"}) ||
             !field(result, "state", "forwarded") ||
             !call_revision_field(result, "mediaRevision", revision, false) ||
-            revision != 1)
+            revision != media_revision_)
           return false;
         state_ = HumanCallState::ConnectingMedia;
         phase_at_ = now;
@@ -1655,7 +1921,7 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
               !exact_keys(result, {"mediaRevision", "state"}) ||
               !field(result, "state", "forwarded") ||
               !call_revision_field(result, "mediaRevision", revision, false) ||
-              revision != 1)
+              revision != media_revision_)
             return false;
           return true;
         }
@@ -1679,7 +1945,7 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
                                         return media_.p2p_remote_answer_matches(sdp) ||
                                                media_.apply_answer(sdp);
                                       })
-                       : (sdp_payload(message, answer) &&
+                       : (sdp_payload(message, answer, media_revision_) &&
                           media_.apply_answer(answer)));
         if (state_ != HumanCallState::Negotiating ||
             message.method != "mediaAnswer" || !answer_applied)
@@ -1691,6 +1957,30 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
         if (message.method != "requestAck" || !ack_method(message, expected) ||
             expected != method)
           return false;
+        const bool failure_ack =
+            !failure_token_.empty() && message.token == failure_token_;
+        const bool stop_ack =
+            !switch_stop_token_.empty() && message.token == switch_stop_token_;
+        if (failure_ack || stop_ack) {
+          auto data = object_field(message);
+          const auto* result = cJSON_GetObjectItemCaseSensitive(data.get(), "result");
+          std::uint64_t revision = 0;
+          if (!exact_keys(result, {"mediaRevision", "state"}) ||
+              !call_revision_field(result, "mediaRevision", revision, false))
+            return false;
+          if (failure_ack) {
+            if (!field(result, "state", "switching") || revision != media_revision_)
+              return false;
+            failure_token_.clear();
+            failure_acked_ = true;
+            return true;
+          }
+          if (!field(result, "state", "stopped") ||
+              revision != switch_previous_revision_)
+            return false;
+          switch_stop_token_.clear();
+          return true;
+        }
         state_acked_ = true;
         if (established_) {
           state_ = HumanCallState::Connected;
@@ -1751,7 +2041,8 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             !invite_payload(message, wall_highwater_, deadline, invite_config,
                             endpoint_source_ != nullptr, source_session,
                             handoff_id, p2p) ||
-            (p2p.selected && (!config_.p2p || p2p.role != CallP2PRole::Offerer)))
+            ((p2p.selected || p2p.explicit_relay) &&
+             (!config_.p2p || p2p.role != CallP2PRole::Offerer)))
           return false;
         if (state_ != HumanCallState::Available || !media_.available()) {
             Envelope busy;
@@ -1779,8 +2070,22 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
         selected_receive_video_ = receive_video_selected(message);
         selected_udp_av_ = field(object_field(message).get(), "transport", "udpAv");
         p2p_selected_ = p2p.selected;
+        p2p_fallback_ = p2p.selected && p2p.fallback_required;
+        media_revision_ = 1;
+        failure_reported_ = false;
+        failure_acked_ = false;
+        failure_token_.clear();
+        failure_at_ = 0;
+        switch_id_.clear();
+        switch_stage_.clear();
+        switch_previous_revision_ = 0;
+        switch_target_revision_ = 0;
+        switch_deadline_ = 0;
+        switch_stop_token_.clear();
+        switch_stop_sent_ = false;
         p2p_role_ = p2p.role;
         p2p_stun_url_ = std::move(p2p.stun_url);
+        ++negotiation_round_;
         phase_at_ = now;
         state_ = HumanCallState::Ringing;
         return true;
@@ -1790,12 +2095,13 @@ bool HumanCallClient::receive(std::string_view topic, std::string_view body, std
             *message.event_sequence <= event_seq_)
             return true;
         auto data = object_field(message);
+        std::uint64_t revision = 0;
         if (message.request || message.code || message.session != session_ ||
             !message.event_sequence || *message.event_sequence != event_seq_ + 1 ||
             !exact_keys(data.get(), {"state", "mediaRevision"}) ||
             !field(data.get(), "state", "established") ||
-            !cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(data.get(), "mediaRevision")) ||
-            cJSON_GetObjectItemCaseSensitive(data.get(), "mediaRevision")->valuedouble != 1 ||
+            !call_revision_field(data.get(), "mediaRevision", revision, false) ||
+            revision != media_revision_ ||
             (state_ != HumanCallState::WaitingEstablished && state_ != HumanCallState::Connected))
             return false;
         event_seq_ = *message.event_sequence;
@@ -2467,7 +2773,8 @@ bool HumanCallClient::offer_ready(std::string_view sdp, std::uint64_t now) {
         return false;
     auto payload = selected_udp_av_
                        ? std::string(R"({"mediaRevision":1,"udpAv":{"profile":"opus16-jpeg240-ctr128-v1"}})")
-                       : (p2p_selected_ ? p2p_description_payload(sdp) : offer_payload(sdp));
+                       : (p2p_selected_ ? p2p_description_payload(sdp, media_revision_)
+                                        : offer_payload(sdp, media_revision_));
     if (payload.empty())
         return false;
     offer_token_ = next_token();
@@ -2480,11 +2787,44 @@ bool HumanCallClient::media_connected(std::uint64_t now) {
     state_token_ = next_token();
     phase_at_ = now;
     const auto state_payload =
-        p2p_selected_ ? R"({"mediaRevision":1,"route":"p2p","state":"connected"})"
-                      : R"({"mediaRevision":1,"state":"connected"})";
+        p2p_selected_
+            ? std::string(R"({"mediaRevision":)") + std::to_string(media_revision_) +
+                  R"(,"route":"p2p","state":"connected"})"
+            : std::string(R"({"mediaRevision":)") + std::to_string(media_revision_) +
+                  R"(,"state":"connected"})";
     if (!send("mediaState", state_token_, state_payload, true))
         return false;
     state_ = HumanCallState::WaitingEstablished;
+    return true;
+}
+bool HumanCallClient::p2p_failure_reportable() const {
+    if (!p2p_selected_ || !p2p_fallback_ || !switch_id_.empty() || !failure_token_.empty() ||
+        failure_reported_)
+        return false;
+    return state_ == HumanCallState::Negotiating || state_ == HumanCallState::ConnectingMedia ||
+           state_ == HumanCallState::WaitingEstablished || state_ == HumanCallState::Connected;
+}
+bool HumanCallClient::p2p_media_failed(std::uint64_t now, std::string_view reason) {
+    if (!p2p_failure_reportable())
+        return false;
+    std::string_view fixed_reason = "transportFailed";
+    if (reason == "iceDisconnected" || reason == "negotiationTimeout" ||
+        reason == "transportFailed")
+        fixed_reason = reason;
+    const std::string payload =
+        std::string(R"({"mediaRevision":)") + std::to_string(media_revision_) +
+        R"(,"route":"p2p","state":"failed","reason":")" + std::string(fixed_reason) + R"("})";
+    const auto token = next_token();
+    failure_token_ = token;
+    failure_reported_ = true;
+    failure_at_ = now;
+    failure_acked_ = false;
+    if (!send_at("mediaState", token, payload, true, now)) {
+        failure_token_.clear();
+        failure_reported_ = false;
+        failure_at_ = 0;
+        return false;
+    }
     return true;
 }
 bool HumanCallClient::control_track(std::string_view track_id, bool paused, std::uint64_t now) {
@@ -2498,7 +2838,8 @@ bool HumanCallClient::control_track(std::string_view track_id, bool paused, std:
     track_state_ = paused ? "paused" : "active";
     track_sent_at_ = phase_at_ = now;
     const std::string payload = std::string("{\"trackId\":\"") + track_id_ + "\",\"operation\":\"" +
-                                (paused ? "pause" : "resume") + "\",\"mediaRevision\":1}";
+                                (paused ? "pause" : "resume") + "\",\"mediaRevision\":" +
+                                std::to_string(media_revision_) + "}";
     if (!send("trackControl", track_token_, payload, true)) {
         track_token_.clear();
         track_id_.clear();

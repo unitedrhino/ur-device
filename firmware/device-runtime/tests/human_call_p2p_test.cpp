@@ -271,7 +271,7 @@ TEST(HumanCallP2P, CapabilityUsesPlatformHumanCallShapeAndHonestCallTypes) {
   const auto &payload = mqtt.sent.front().payload;
   EXPECT_NE(
       payload.find(
-          R"("humanCall":{"callTypes":["voice"],"ice":true,"iceModes":["hostOnly","stunOnly"],"roles":["offerer","answerer"],"routes":["auto","p2p","relay"],"transport":"webrtc"})"),
+          R"("humanCall":{"callTypes":["voice"],"ice":true,"iceModes":["hostOnly","stunOnly"],"relayFallback":true,"roles":["offerer","answerer"],"routes":["auto","p2p","relay"],"transport":"webrtc"})"),
       std::string::npos)
       << payload;
   EXPECT_EQ(payload.find(R"("callTypes":["voice","video"])"),
@@ -399,8 +399,8 @@ TEST(HumanCallP2P, CallerWaitsForForwardedAcceptedOfferThenAnswersOnce) {
   Ready(client, mqtt, true);
   ASSERT_TRUE(client.dial("product:peer", 5));
   const auto create = mqtt.sent.back();
-  EXPECT_NE(create.payload.find(R"("route":"p2p")"), std::string::npos);
-  EXPECT_NE(create.payload.find(R"("fallbackRequired":false)"),
+  EXPECT_NE(create.payload.find(R"("route":"auto")"), std::string::npos);
+  EXPECT_NE(create.payload.find(R"("fallbackRequired":true)"),
             std::string::npos);
   EXPECT_EQ(create.payload.find(R"("role")"), std::string::npos);
   Envelope created = Reply(
@@ -508,8 +508,8 @@ TEST(HumanCallP2P, UnsupportedOrMismatchedRouteFailsBeforePeerBegin) {
   Ready(client, mqtt, true);
   ASSERT_TRUE(client.dial("product:peer", 5));
   const auto create = mqtt.sent.back();
-  EXPECT_NE(create.payload.find(R"("route":"p2p")"), std::string::npos);
-  EXPECT_NE(create.payload.find(R"("fallbackRequired":false)"),
+  EXPECT_NE(create.payload.find(R"("route":"auto")"), std::string::npos);
+  EXPECT_NE(create.payload.find(R"("fallbackRequired":true)"),
             std::string::npos);
   EXPECT_EQ(create.payload.find(R"("role")"), std::string::npos);
   auto created = Reply(
@@ -526,6 +526,210 @@ TEST(HumanCallP2P, UnsupportedOrMismatchedRouteFailsBeforePeerBegin) {
       6, 1000000));
   EXPECT_EQ(media.p2p_begins, 0);
   EXPECT_EQ(media.legacy_begins, 0);
+}
+
+TEST(HumanCallP2P, ExplicitRelaySelectionUsesLegacyRelayWithoutP2P) {
+  P2PMqtt mqtt;
+  P2PMedia media;
+  HumanCallConfig config;
+  config.p2p = true;
+  config.borrowed_connection = true;
+  HumanCallClient client(mqtt, media, "p/d", "p2p-relay-selected", config);
+  Ready(client, mqtt, true);
+  ASSERT_TRUE(client.dial("product:peer", 5));
+  const auto create = mqtt.sent.back();
+  EXPECT_NE(create.payload.find(R"("route":"auto")"), std::string::npos);
+  EXPECT_NE(create.payload.find(R"("fallbackRequired":true)"),
+            std::string::npos);
+  auto created = Reply(
+      create, "sessionCreated",
+      R"({"state":"inviting","callGroupId":"group","selected":{"transport":"webrtc","route":"relay","role":"answerer","mediaRevision":1,"relayStatus":"reserved"},"tracks":[{"trackId":"mic-1","kind":"audio","sourceId":"mic","direction":"sendonly","codec":"opus","state":"requested"},{"trackId":"speaker-1","kind":"audio","sourceId":"speaker","direction":"recvonly","codec":"opus","state":"requested"},{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})");
+  created.session = "relay-session";
+  ASSERT_TRUE(Deliver(client, created, 6));
+  EXPECT_EQ(client.state(), HumanCallState::Negotiating);
+  EXPECT_EQ(media.legacy_begins, 1);
+  EXPECT_EQ(media.p2p_begins, 0);
+  EXPECT_FALSE(client.p2p_active());
+  EXPECT_EQ(client.media_revision(), 1);
+  ASSERT_TRUE(client.offer_ready("v=0\r\ns=relay-offer\r\n", 7));
+  const auto offer = mqtt.sent.back();
+  EXPECT_NE(offer.payload.find(R"("mediaRevision":1)"), std::string::npos);
+  EXPECT_EQ(offer.payload.find(R"("route")"), std::string::npos);
+}
+
+TEST(HumanCallP2P, FailureSwitchesToReservedRelayWithIncrementedRevision) {
+  P2PMqtt mqtt;
+  P2PMedia media;
+  HumanCallConfig config;
+  config.p2p = true;
+  config.borrowed_connection = true;
+  HumanCallClient client(mqtt, media, "p/d", "p2p-fallback-switch", config);
+  Ready(client, mqtt, true);
+  ASSERT_TRUE(client.dial("product:peer", 5));
+  const auto create = mqtt.sent.back();
+  auto created = Reply(
+      create, "sessionCreated",
+      R"({"state":"inviting","callGroupId":"group","selected":{"transport":"webrtc","route":"p2p","iceMode":"hostOnly","iceServers":[],"role":"answerer","mediaRevision":1,"relayStatus":"reserved","fallbackRequired":true},"tracks":[{"trackId":"mic-1","kind":"audio","sourceId":"mic","direction":"sendonly","codec":"opus","state":"requested"},{"trackId":"speaker-1","kind":"audio","sourceId":"speaker","direction":"recvonly","codec":"opus","state":"requested"},{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})");
+  created.session = "switch-session";
+  ASSERT_TRUE(Deliver(client, created, 6));
+  EXPECT_TRUE(client.p2p_active());
+  EXPECT_TRUE(client.p2p_fallback_enabled());
+  Envelope remote_offer;
+  remote_offer.request = true;
+  remote_offer.token = "remote-offer";
+  remote_offer.method = "mediaOffer";
+  remote_offer.session = "switch-session";
+  remote_offer.payload =
+      std::string(
+          R"({"mediaRevision":1,"route":"p2p","webrtc":{"iceMode":"complete","sdp":")") +
+      EscapeJson(kOfferSdp) + R"("}})";
+  ASSERT_TRUE(Deliver(client, remote_offer, 7));
+  ASSERT_EQ(mqtt.sent.back().method, "mediaAnswer");
+  const auto answer_request = mqtt.sent.back();
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(answer_request, "requestAck",
+            R"({"requestMethod":"mediaAnswer","result":{"mediaRevision":1,"state":"forwarded"}})"),
+      8));
+  EXPECT_EQ(client.state(), HumanCallState::ConnectingMedia);
+  media.is_connected = true;
+  ASSERT_GE(client.negotiation_round(), 1U);
+  const auto round_before = client.negotiation_round();
+  ASSERT_TRUE(client.media_connected(10));
+  const auto state_request = mqtt.sent.back();
+  EXPECT_NE(state_request.payload.find(R"("route":"p2p")"), std::string::npos);
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(state_request, "requestAck",
+            R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"connected"}})"),
+      11));
+  Envelope established;
+  established.request = false;
+  established.token = "established-1";
+  established.method = "sessionEstablished";
+  established.session = "switch-session";
+  established.event_sequence = 1;
+  established.payload = R"({"state":"established","mediaRevision":1})";
+  ASSERT_TRUE(Deliver(client, established, 12));
+  ASSERT_EQ(client.state(), HumanCallState::Connected);
+
+  media.is_connected = false;
+  ASSERT_TRUE(client.p2p_media_failed(20, "iceDisconnected"));
+  const auto failed = mqtt.sent.back();
+  EXPECT_EQ(failed.method, "mediaState");
+  EXPECT_NE(failed.payload.find(R"("mediaRevision":1)"), std::string::npos);
+  EXPECT_NE(failed.payload.find(R"("route":"p2p")"), std::string::npos);
+  EXPECT_NE(failed.payload.find(R"("state":"failed")"), std::string::npos);
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(failed, "requestAck",
+            R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"switching"}})"),
+      21));
+  const auto closes_before = media.closes;
+
+  Envelope stop_notice;
+  stop_notice.request = false;
+  stop_notice.token = "switch-stop-event";
+  stop_notice.method = "mediaUpdated";
+  stop_notice.session = "switch-session";
+  stop_notice.event_sequence = 2;
+  stop_notice.payload =
+      R"({"switchId":"switch-1","stage":"stop","previousRoute":"p2p","route":"relay","previousMediaRevision":1,"mediaRevision":2,"expiresAt":9000000})";
+  ASSERT_TRUE(Deliver(client, stop_notice, 22));
+  EXPECT_GT(media.closes, closes_before);
+  const auto stop_fact = mqtt.sent.back();
+  EXPECT_EQ(stop_fact.method, "mediaState");
+  EXPECT_NE(stop_fact.payload.find(R"("switchId":"switch-1")"), std::string::npos);
+  EXPECT_NE(stop_fact.payload.find(R"("state":"stopped")"), std::string::npos);
+  EXPECT_NE(stop_fact.payload.find(R"("mediaRevision":1)"), std::string::npos);
+  EXPECT_TRUE(client.p2p_switching());
+
+  Envelope negotiate_notice = stop_notice;
+  negotiate_notice.token = "switch-negotiate-event";
+  negotiate_notice.event_sequence = 3;
+  negotiate_notice.payload =
+      R"({"switchId":"switch-1","stage":"negotiate","previousRoute":"p2p","route":"relay","previousMediaRevision":1,"mediaRevision":2,"expiresAt":9000000})";
+  ASSERT_TRUE(Deliver(client, negotiate_notice, 24));
+  // 平台先投递协商通知再重投原停流ACK时，已取消旧请求的迟到应答不能使新中继腿失败。
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(stop_fact, "requestAck",
+            R"({"requestMethod":"mediaState","result":{"mediaRevision":1,"state":"stopped"}})"),
+      24));
+  EXPECT_EQ(client.state(), HumanCallState::Negotiating);
+  EXPECT_FALSE(client.p2p_active());
+  EXPECT_FALSE(client.p2p_switching());
+  EXPECT_EQ(client.media_revision(), 2);
+  EXPECT_EQ(media.legacy_begins, 1);
+  EXPECT_GT(client.negotiation_round(), round_before);
+
+  ASSERT_TRUE(client.offer_ready("v=0\r\ns=relay-offer\r\n", 25));
+  const auto relay_offer = mqtt.sent.back();
+  EXPECT_NE(relay_offer.payload.find(R"("mediaRevision":2)"), std::string::npos);
+  EXPECT_EQ(relay_offer.payload.find(R"("route")"), std::string::npos);
+  Envelope relay_answer =
+      Reply(relay_offer, "mediaAnswer",
+            R"({"mediaRevision":2,"webrtc":{"iceMode":"complete","sdp":"v=0\r\ns=relay-answer\r\n"}})");
+  ASSERT_TRUE(Deliver(client, relay_answer, 26));
+  EXPECT_EQ(client.state(), HumanCallState::ConnectingMedia);
+  media.is_connected = true;
+  ASSERT_TRUE(client.media_connected(27));
+  const auto relay_state = mqtt.sent.back();
+  EXPECT_NE(relay_state.payload.find(R"("mediaRevision":2)"), std::string::npos);
+  EXPECT_EQ(relay_state.payload.find(R"("route")"), std::string::npos);
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(relay_state, "requestAck",
+            R"({"requestMethod":"mediaState","result":{"mediaRevision":2,"state":"connected"}})"),
+      28));
+  Envelope relay_established = established;
+  relay_established.token = "established-2";
+  relay_established.event_sequence = 4;
+  relay_established.payload = R"({"state":"established","mediaRevision":2})";
+  ASSERT_TRUE(Deliver(client, relay_established, 29));
+  EXPECT_EQ(client.state(), HumanCallState::Connected);
+
+  ASSERT_TRUE(client.control_track("mic-1", true, 30));
+  const auto track = mqtt.sent.back();
+  EXPECT_NE(track.payload.find(R"("mediaRevision":2)"), std::string::npos);
+  Envelope track_state;
+  track_state.request = false;
+  track_state.token = track.token;
+  track_state.method = "trackState";
+  track_state.session = "switch-session";
+  track_state.code = 200;
+  track_state.payload =
+      R"({"trackId":"mic-1","state":"paused","mediaRevision":2})";
+  ASSERT_TRUE(Deliver(client, track_state, 31));
+  EXPECT_FALSE(client.track_control_pending());
+}
+
+TEST(HumanCallP2P, AnswererInviteEnablesReservedFallback) {
+  P2PMqtt mqtt;
+  P2PMedia media;
+  HumanCallConfig config;
+  config.p2p = true;
+  config.borrowed_connection = true;
+  HumanCallClient client(mqtt, media, "p/d", "p2p-answerer-fallback", config);
+  Ready(client, mqtt, true);
+  Envelope invite;
+  invite.request = true;
+  invite.token = "fallback-invite";
+  invite.method = "sessionInvite";
+  invite.session = "fallback-invite-session";
+  invite.event_sequence = 1;
+  invite.payload =
+      R"({"purpose":"humanCall","callType":"video","admission":"accept","transport":"webrtc","route":"p2p","iceMode":"hostOnly","iceServers":[],"role":"offerer","mediaRevision":1,"relayStatus":"reserved","fallbackRequired":true,"expiresAt":9000000,"callGroupId":"group","tracks":[{"trackId":"mic-1","kind":"audio","sourceId":"mic","direction":"sendonly","codec":"opus","state":"requested"},{"trackId":"speaker-1","kind":"audio","sourceId":"speaker","direction":"recvonly","codec":"opus","state":"requested"},{"trackId":"video-1","kind":"video","sourceId":"front","direction":"sendonly","codec":"H264","state":"requested"}]})";
+  ASSERT_TRUE(Deliver(client, invite, 5));
+  ASSERT_TRUE(client.accept(6));
+  ASSERT_TRUE(Deliver(
+      client,
+      Reply(mqtt.sent.back(), "requestAck",
+            R"({"requestMethod":"sessionAccept","result":{"state":"negotiating"}})"),
+      7));
+  EXPECT_TRUE(client.p2p_active());
+  EXPECT_TRUE(client.p2p_fallback_enabled());
+  EXPECT_TRUE(client.p2p_failure_reportable());
 }
 
 } // namespace

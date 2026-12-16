@@ -1897,7 +1897,7 @@ private:
          * accept/reject/hangup/mic/cam 分别映射接听/拒接/挂断/麦克风开关/摄像头开关。 */
         const esp_console_cmd_t cmd_sig_call = {
             .command = "sig_call",
-            .help = "human call control: sig_call <accept|reject|hangup|mic|cam|dial target [voice]>",
+            .help = "human call control: sig_call <accept|reject|hangup|mic|cam|failp2p|dial target [voice]>",
             .hint = NULL,
             .func = NULL,
             .argtable = NULL,
@@ -1914,11 +1914,13 @@ private:
                     call.UiToggleMic();
                 } else if (strcmp(action, "cam") == 0) {
                     call.UiToggleCamera();
+                } else if (strcmp(action, "failp2p") == 0) {
+                    call.UiSimulateP2PFailure();
                 } else if (strcmp(action, "dial") == 0 && (argc == 3 || argc == 4)) {
                     const bool voice_only = argc == 4 && strcmp(argv[3], "voice") == 0;
                     if ((argc == 4 && !voice_only) || !call.Dial(argv[2], voice_only)) return 1;
                 } else {
-                    printf("usage: sig_call <accept|reject|hangup|mic|cam|dial target [voice]>\n");
+                    printf("usage: sig_call <accept|reject|hangup|mic|cam|failp2p|dial target [voice]>\n");
                     return 1;
                 }
                 printf("sig_call %s dispatched\n", action);

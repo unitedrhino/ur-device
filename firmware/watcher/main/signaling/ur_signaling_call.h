@@ -105,6 +105,8 @@ public:
     void UiHangUp(std::uint32_t generation);
     void UiToggleMic();    /* 切换本端麦克风轨 pause/resume。 */
     void UiToggleCamera(); /* 切换本端摄像头轨 pause/resume。 */
+    // UiSimulateP2PFailure 仅供串口验收触发一次P2P失败上报，验证平台中继回退而不改公开信令。
+    void UiSimulateP2PFailure();
 
     // Dial 将已解析的产品:设备目标排入信令任务；true只表示受理，接通由状态回调确认。
     bool Dial(const std::string& target, bool voice_only = false);

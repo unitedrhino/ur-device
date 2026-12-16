@@ -265,6 +265,7 @@ public:
         kUiToggleMic = 4,
         kUiToggleCamera = 5,
         kUiDial = 6,  // 已授权设备目标的主动呼叫，和来电操作共用任务队列。
+        kUiSimulateP2PFailure = 7,  // 仅串口验收触发P2P失败上报，不授予额外媒体。
     };
     /* QueuedUiCommand 将投递时的来电代次与动作一起交给信令线程。 */
     struct QueuedUiCommand {
@@ -393,6 +394,7 @@ private:
     std::uint64_t playback_epoch_ = 0;
     std::uint64_t epoch_counter_ = 0;
     std::uint64_t ice_down_since_ = 0;
+    std::uint64_t negotiation_round_ = 0;  // 当前媒体协商轮次，变更时复位offer/连通旗标。
 #if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
     bool renderer_started_ = false;
     bool remote_video_selected_ = false;  // 只由严格邀请中的video-in轨启用，三轨通话保持关闭。
@@ -2608,6 +2610,7 @@ void UrSignalingCall::Impl::TeardownLeg() {
     offer_sent_ = connected_reported_ = media_active_ = false;
     mic_paused_ = camera_paused_ = false;
     ice_down_since_ = 0;
+    negotiation_round_ = 0;
     leg_started_ms_ = 0;
     last_client_state_ = ur::device::HumanCallState::Idle;
     /* 异常并存时也须保留等待邀请的终态，不能让旧邀请因销毁腿而复活。 */
@@ -2957,47 +2960,16 @@ void UrSignalingCall::Impl::ApplyUiCommand(int command, std::uint64_t now) {
                 NotifyTrackState();
             }
             break;
+        case kUiSimulateP2PFailure:
+            if (client_->p2p_active() && client_->p2p_failure_reportable()) {
+                if (client_->p2p_media_failed(now, "iceDisconnected"))
+                    ESP_LOGW(kTag, "serial simulated p2p failure reported");
+                else
+                    ESP_LOGW(kTag, "serial simulated p2p failure rejected");
+            }
+            break;
         default:
             break;
-    }
-}
-
-void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
-    if (client_ == nullptr || media_ == nullptr) {
-        return;
-    }
-    const auto state = client_->state();
-    if (state == ur::device::HumanCallState::Negotiating && !offer_sent_) {
-        const auto offer = client_->p2p_offer_pending() ? media_->take_p2p_local_description()
-                                                       : media_->TakeOffer();
-        if (offer.has_value()) {
-            offer_sent_ = true;
-#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
-            /* 视频通话才要求视频m-line；纯语音SDP和UDP固定格式由人际核心按邀请类型校验。 */
-            if (!voice_call_ && !media_->IsUDP() &&
-                offer->find("m=video ") == std::string::npos) {
-                ESP_LOGE(kTag, "call offer lacks video m-line; ending leg");
-                client_->end(now);
-                return;
-            }
-#endif
-            if (!client_->offer_ready(*offer, now)) {
-                ESP_LOGW(kTag, "offer_ready rejected");
-            }
-        }
-    }
-    if (state == ur::device::HumanCallState::ConnectingMedia && media_->connected() &&
-        !connected_reported_) {
-        connected_reported_ = true;
-        StartMedia();
-        if (!client_->media_connected(now)) {
-            ESP_LOGW(kTag, "media_connected rejected");
-        }
-        return;
-    }
-    if (connected_reported_ && media_->connected() && !media_active_) {
-        /* ICE 短暂断开后再次连通：恢复本地采集与渲染（看门狗未触发挂断时）。 */
-        StartMedia();
     }
 }
 
@@ -3012,11 +2984,15 @@ void UrSignalingCall::Impl::WatchIceDrop(std::uint64_t now) {
             if (ice_down_since_ == 0) {
                 ice_down_since_ = now;
                 StopMedia();
-            } else if (now - ice_down_since_ >= kIceDropHangupMs) {
+            } else if (now - ice_down_since_ >= kIceDropHangupMs &&
+                       !client_->p2p_failing()) {
                 ESP_LOGW(kTag, "ice dropped over %llu ms; hanging up",
                          static_cast<unsigned long long>(kIceDropHangupMs));
                 ice_down_since_ = 0;
                 client_->end(now);
+            } else if (now - ice_down_since_ >= 500 && client_->p2p_failure_reportable()) {
+                if (client_->p2p_media_failed(now, "iceDisconnected"))
+                    ESP_LOGW(kTag, "p2p ice disconnected; reported for relay fallback");
             }
         }
     } else {
@@ -3087,6 +3063,69 @@ void UrSignalingCall::Impl::RecoverIfFailed(std::uint64_t now) {
     }
 }
 
+void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
+    if (client_ == nullptr || media_ == nullptr) {
+        return;
+    }
+    const auto round = client_->negotiation_round();
+    if (round != negotiation_round_) {
+        negotiation_round_ = round;
+        offer_sent_ = false;
+        connected_reported_ = false;
+        ice_down_since_ = 0;
+        leg_started_ms_ = now;
+    }
+    const auto state = client_->state();
+    if (client_->p2p_failure_reportable()) {
+        const auto p2p_state = media_->p2p_state();
+        if (p2p_state == ur::device::CallP2PState::Failed ||
+            p2p_state == ur::device::CallP2PState::Closed ||
+            p2p_state == ur::device::CallP2PState::Disconnected) {
+            if (client_->p2p_media_failed(now, "transportFailed"))
+                ESP_LOGW(kTag, "p2p failure reported; waiting relay fallback");
+        } else if (state == ur::device::HumanCallState::Connected && !media_->connected()) {
+            if (ice_down_since_ == 0) {
+                ice_down_since_ = now;
+                StopMedia();
+            } else if (now - ice_down_since_ >= 500 &&
+                       client_->p2p_media_failed(now, "iceDisconnected")) {
+                ESP_LOGW(kTag, "p2p ice disconnected; reported for relay fallback");
+            }
+        }
+    }
+    if (state == ur::device::HumanCallState::Negotiating && !offer_sent_) {
+        const auto offer = client_->p2p_offer_pending() ? media_->take_p2p_local_description()
+                                                       : media_->TakeOffer();
+        if (offer.has_value()) {
+            offer_sent_ = true;
+#if CONFIG_UR_AI_SIGNALING_WEBRTC_VIDEO
+            /* 视频通话才要求视频m-line；纯语音SDP和UDP固定格式由人际核心按邀请类型校验。 */
+            if (!voice_call_ && !media_->IsUDP() &&
+                offer->find("m=video ") == std::string::npos) {
+                ESP_LOGE(kTag, "call offer lacks video m-line; ending leg");
+                client_->end(now);
+                return;
+            }
+#endif
+            if (!client_->offer_ready(*offer, now)) {
+                ESP_LOGW(kTag, "offer_ready rejected");
+            }
+        }
+    }
+    if (state == ur::device::HumanCallState::ConnectingMedia && media_->connected() &&
+        !connected_reported_) {
+        connected_reported_ = true;
+        StartMedia();
+        if (!client_->media_connected(now)) {
+            ESP_LOGW(kTag, "media_connected rejected");
+        }
+        return;
+    }
+    if (connected_reported_ && media_->connected() && !media_active_) {
+        /* ICE 短暂断开后再次连通：恢复本地采集与渲染（看门狗未触发挂断时）。 */
+        StartMedia();
+    }
+}
 // StartMedia 接管本次通话的采集和播放，并按需启动视频；重复启动或缺少PCM桥时直接返回。
 void UrSignalingCall::Impl::StartMedia() {
     if (media_active_ || pcm_ == nullptr) {
@@ -3468,6 +3507,7 @@ void UrSignalingCall::UiHangUp(std::uint32_t generation) {
 }
 void UrSignalingCall::UiToggleMic() { impl_->PostUi(Impl::kUiToggleMic); }
 void UrSignalingCall::UiToggleCamera() { impl_->PostUi(Impl::kUiToggleCamera); }
+void UrSignalingCall::UiSimulateP2PFailure() { impl_->PostUi(Impl::kUiSimulateP2PFailure); }
 
 bool UrSignalingCall::Dial(const std::string& target, bool voice_only) {
     return impl_->PostDial(target, voice_only);
