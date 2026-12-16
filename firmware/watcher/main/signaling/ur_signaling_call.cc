@@ -3070,6 +3070,10 @@ void UrSignalingCall::Impl::DriveNegotiation(std::uint64_t now) {
     const auto round = client_->negotiation_round();
     if (round != negotiation_round_) {
         negotiation_round_ = round;
+        ESP_LOGI(kTag, "human media round=%llu revision=%llu p2p=%d",
+                 static_cast<unsigned long long>(round),
+                 static_cast<unsigned long long>(client_->media_revision()),
+                 client_->p2p_active() ? 1 : 0);
         offer_sent_ = false;
         connected_reported_ = false;
         ice_down_since_ = 0;
