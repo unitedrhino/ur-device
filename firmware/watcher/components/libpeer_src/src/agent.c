@@ -711,7 +711,13 @@ int agent_send_binding_request(Agent* agent) {
   PEER_CONN_TRACE("ice_check");
   memset(&msg, 0, sizeof(msg));
   agent_create_binding_request(agent, &msg);
-  agent->binding_request_sent_time = ports_get_epoch_time();
+  uint32_t sent_at = ports_get_epoch_time();
+  const int was_pending = agent->binding_request_pending;
+  agent->binding_request_sent_time = sent_at;
+  if (!was_pending) {
+    /* 新事务首次发送才重置超时起点；重试只更新交易与最近发送时间。 */
+    agent->binding_request_started_time = sent_at;
+  }
   header = (StunHeader*)msg.buf;
   memcpy(agent->binding_request_transaction_id, header->transaction_id,
          sizeof(agent->binding_request_transaction_id));

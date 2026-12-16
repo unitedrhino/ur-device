@@ -495,13 +495,23 @@ int peer_connection_loop(PeerConnection* pc) {
 
 #if CONFIG_STUN_KEEPALIVE_INTERVAL > 0
       {
-        uint32_t elapsed =
-            (uint32_t)(ports_get_epoch_time() - pc->agent.binding_request_sent_time);
+        const uint32_t now = ports_get_epoch_time();
+        const uint32_t elapsed =
+            (uint32_t)(now - pc->agent.binding_request_sent_time);
 
         if (pc->agent.binding_request_pending) {
-          if (elapsed >= CONFIG_STUN_KEEPALIVE_TIMEOUT) {
+          const uint32_t pending_elapsed =
+              (uint32_t)(now - pc->agent.binding_request_started_time);
+          if (pending_elapsed >= CONFIG_STUN_KEEPALIVE_TIMEOUT) {
             LOGW("STUN keepalive response timeout");
             STATE_CHANGED(pc, PEER_CONNECTION_CLOSED);
+          } else if (elapsed >= CONFIG_STUN_KEEPALIVE_INTERVAL) {
+            /* 单次STUN保活丢包时按周期重发新事务，超时只从首次待响应起算。 */
+            if (agent_send_binding_request(&pc->agent) < 0) {
+              LOGW("Failed to resend STUN keepalive");
+            } else {
+              LOGD("Resent STUN keepalive");
+            }
           }
         } else if (elapsed >= CONFIG_STUN_KEEPALIVE_INTERVAL) {
           if (agent_send_binding_request(&pc->agent) < 0) {

@@ -1846,7 +1846,7 @@ private:
                 return false;
             }
             p2p_sdp_taken_ = false;
-            ESP_LOGI(kTag, "call P2P local %s ready (%u bytes, stun=%s)",
+            ESP_LOGI(kTag, "call P2P local %s ready (%u bytes, ice=%s)",
                      p2p_role_ == P2PRole::kOfferer ? "offer" : "answer",
                      static_cast<unsigned>(p2p_local_sdp_.size()),
                      p2p_ice_.turn_only() ? "turn-only"

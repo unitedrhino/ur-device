@@ -76,6 +76,8 @@ struct Agent {
   Address host_addr;
   int b_host_addr;
   uint32_t binding_request_sent_time;
+  /* 当前待响应STUN事务首次发送时间，用于有界超时；重试只刷新 sent_time。 */
+  uint32_t binding_request_started_time;
   uint8_t binding_request_transaction_id[12];
   int binding_request_pending;
 
